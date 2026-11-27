@@ -371,12 +371,14 @@ struct OrbRootView: View {
                     .scale(scale: 0.88, anchor: controller.expansionAnchor)
                         .combined(with: .opacity)
                 )
-            } else {
+            }
+
+            if !controller.isPanelInExpandedBounds && settings.restingMode != .hotkeyOnly {
                 CollapsedOrbView(
                     controller: controller,
                     settings: settings
                 )
-                .transition(.opacity)
+                .transition(.asymmetric(insertion: .opacity, removal: .identity))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

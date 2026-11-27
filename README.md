@@ -42,7 +42,7 @@
 # 仅编译并生成 OrbDock.app
 ./build_app.sh
 
-# 编译并打包发布用 DMG（输出至 dist/OrbDock-1.0.1.dmg 与 .sha256）
+# 编译并打包发布用 DMG（输出至 dist/OrbDock-1.0.2.dmg 与 .sha256）
 ./scripts/build_dmg.sh
 ```
 

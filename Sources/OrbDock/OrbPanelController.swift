@@ -85,6 +85,11 @@ enum PillMetrics {
 
 final class OrbPanelController: ObservableObject {
     @Published var isExpanded: Bool = false
+    /// Tracks whether the NSPanel is currently sized/positioned for an expanded launcher
+    /// (including during the expand/collapse animations). `CollapsedOrbView` is only rendered
+    /// when this is `false`, preventing the resting edge sliver from ever flashing inside the
+    /// expanded or radial panel bounds.
+    @Published var isPanelInExpandedBounds: Bool = false
     @Published var isHoveredCollapsed: Bool = false
     @Published var isDragging: Bool = false
     @Published var isTemporarySummon: Bool = false
@@ -110,6 +115,7 @@ final class OrbPanelController: ObservableObject {
 
     private var hoverExpandTimer: Timer?
     private var leaveCollapseTimer: Timer?
+    private var collapseWorkItem: DispatchWorkItem?
     private var globalClickMonitor: Any?
     private var globalMouseMoveMonitor: Any?
     private var localMouseMoveMonitor: Any?
@@ -144,6 +150,7 @@ final class OrbPanelController: ObservableObject {
     deinit {
         stopExpandedMonitors()
         hoverExpandTimer?.invalidate()
+        collapseWorkItem?.cancel()
         if let screenParametersObserver {
             NotificationCenter.default.removeObserver(screenParametersObserver)
         }
@@ -167,7 +174,7 @@ final class OrbPanelController: ObservableObject {
             restingAnchor = clampedFloatingAnchor(restingAnchor)
         }
         persistAnchor()
-        if isExpanded {
+        if isExpanded || isPanelInExpandedBounds {
             repositionExpandedPanel(animated: false)
         } else {
             applyCollapsedFrame(animated: false)
@@ -274,7 +281,7 @@ final class OrbPanelController: ObservableObject {
                     self.restingAnchor = self.clampedFloatingAnchor(self.restingAnchor)
                     self.persistAnchor()
                 }
-                if !self.isExpanded {
+                if !self.isExpanded && !self.isPanelInExpandedBounds {
                     self.applyCollapsedFrame(animated: true)
                     self.updateVisibilityForRestingMode()
                 }
@@ -477,7 +484,7 @@ final class OrbPanelController: ObservableObject {
         return frame
     }
 
-    private func applyCollapsedFrame(animated: Bool) {
+    private func applyCollapsedFrame(animated: Bool, display: Bool = true) {
         let size = collapsedSize()
         let frame = CGRect(
             x: round(restingAnchor.x - size.width / 2),
@@ -485,7 +492,7 @@ final class OrbPanelController: ObservableObject {
             width: size.width,
             height: size.height
         )
-        panel.setFrame(frame, display: true, animate: animated)
+        panel.setFrame(frame, display: display, animate: animated)
     }
 
     private func repositionExpandedPanel(animated: Bool) {
@@ -495,7 +502,7 @@ final class OrbPanelController: ObservableObject {
     }
 
     private func updateVisibilityForRestingMode() {
-        if settings.restingMode == .hotkeyOnly && !isExpanded {
+        if settings.restingMode == .hotkeyOnly && !isExpanded && !isPanelInExpandedBounds {
             panel.orderOut(nil)
         } else {
             panel.orderFrontRegardless()
@@ -507,24 +514,51 @@ final class OrbPanelController: ObservableObject {
     func expand(at customAnchor: CGPoint? = nil, temporarySummon: Bool = false) {
         hoverExpandTimer?.invalidate()
         hoverExpandTimer = nil
+        collapseWorkItem?.cancel()
+        collapseWorkItem = nil
 
         if isExpanded && !temporarySummon { return }
+        let wasAlreadyExpanded = isExpanded
 
         appManager.refresh()
-        isTemporarySummon = temporarySummon
-        hoverTarget = nil
         leaveCollapseTimer?.invalidate()
         leaveCollapseTimer = nil
+
+        // 1) Synchronously tear down CollapsedOrbView BEFORE resizing/moving the panel,
+        //    so the resting edge sliver NEVER flashes inside the expanded or radial bounds.
+        var noAnim = Transaction()
+        noAnim.disablesAnimations = true
+        withTransaction(noAnim) {
+            isPanelInExpandedBounds = true
+            isTemporarySummon = temporarySummon
+            hoverTarget = nil
+            if wasAlreadyExpanded {
+                isExpanded = false
+            }
+        }
 
         let anchor = customAnchor ?? restingAnchor
         let targetFrame = computeExpandedFrame(around: anchor)
 
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        hostingView.layoutSubtreeIfNeeded()
         panel.setFrame(targetFrame, display: true, animate: false)
+        CATransaction.commit()
+
         panel.orderFrontRegardless()
         HapticsManager.shared.expand()
 
-        withAnimation(.spring(response: 0.25, dampingFraction: 0.84)) {
-            isExpanded = true
+        let triggerExpandAnimation = { [weak self] in
+            guard let self, self.isPanelInExpandedBounds else { return }
+            withAnimation(.spring(response: 0.25, dampingFraction: 0.84)) {
+                self.isExpanded = true
+            }
+        }
+        if wasAlreadyExpanded {
+            DispatchQueue.main.async(execute: triggerExpandAnimation)
+        } else {
+            triggerExpandAnimation()
         }
 
         startExpandedMonitors()
@@ -533,28 +567,57 @@ final class OrbPanelController: ObservableObject {
     func collapse() {
         hoverExpandTimer?.invalidate()
         hoverExpandTimer = nil
+        collapseWorkItem?.cancel()
+        collapseWorkItem = nil
         stopExpandedMonitors()
 
         guard isExpanded else {
-            updateVisibilityForRestingMode()
+            if isPanelInExpandedBounds {
+                finishCollapseToRestingState()
+            } else {
+                updateVisibilityForRestingMode()
+            }
             return
         }
 
         hoverTarget = nil
 
+        // Keep `isPanelInExpandedBounds == true` throughout the 0.14s fade-out so
+        // `CollapsedOrbView` is NEVER mounted inside the expanded/radial panel bounds.
         withAnimation(.easeIn(duration: 0.14)) {
             isExpanded = false
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+        let workItem = DispatchWorkItem { [weak self] in
             guard let self, !self.isExpanded else { return }
-            self.isTemporarySummon = false
-            self.isHoveredCollapsed = false
-            if self.settings.restingMode == .hotkeyOnly {
-                self.panel.orderOut(nil)
-            } else {
-                self.applyCollapsedFrame(animated: false)
-                self.panel.orderFrontRegardless()
+            self.collapseWorkItem = nil
+            self.finishCollapseToRestingState()
+        }
+        collapseWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: workItem)
+    }
+
+    private func finishCollapseToRestingState() {
+        isTemporarySummon = false
+        isHoveredCollapsed = false
+
+        if settings.restingMode == .hotkeyOnly {
+            panel.orderOut(nil)
+            var noAnim = Transaction()
+            noAnim.disablesAnimations = true
+            withTransaction(noAnim) {
+                isPanelInExpandedBounds = false
+            }
+        } else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            hostingView.layoutSubtreeIfNeeded()
+            applyCollapsedFrame(animated: false, display: true)
+            CATransaction.commit()
+
+            panel.orderFrontRegardless()
+            withAnimation(.easeOut(duration: 0.12)) {
+                isPanelInExpandedBounds = false
             }
         }
     }
@@ -644,20 +707,36 @@ final class OrbPanelController: ObservableObject {
                         continue
                     }
                     startedDragging = true
+                    collapseWorkItem?.cancel()
+                    collapseWorkItem = nil
                     stopExpandedMonitors()
-                    isTemporarySummon = false
-                    hoverTarget = nil
-                    isHoveredCollapsed = true
-                    isDragging = true
-                    isExpanded = false
 
+                    var noAnim = Transaction()
+                    noAnim.disablesAnimations = true
+                    withTransaction(noAnim) {
+                        isTemporarySummon = false
+                        hoverTarget = nil
+                        isHoveredCollapsed = true
+                        isDragging = true
+                        isExpanded = false
+                        isPanelInExpandedBounds = true
+                    }
+
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    hostingView.layoutSubtreeIfNeeded()
                     restingAnchor = clampedFloatingAnchor(currentMouse)
                     dragStartMouse = currentMouse
                     dragStartAnchor = restingAnchor
-                    if settings.restingMode == .autoMagnetic {
+                    if settings.restingMode == .autoMagnetic && settings.snapEdge != .none {
                         settings.snapEdge = .none
                     }
-                    applyCollapsedFrame(animated: false)
+                    applyCollapsedFrame(animated: false, display: true)
+                    CATransaction.commit()
+
+                    withTransaction(noAnim) {
+                        isPanelInExpandedBounds = false
+                    }
                     HapticsManager.shared.snap()
                 } else {
                     continueDrag()
