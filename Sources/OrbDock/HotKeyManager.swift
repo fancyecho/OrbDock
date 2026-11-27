@@ -1,8 +1,11 @@
 import Carbon
+import Combine
 import Foundation
 
-final class HotKeyManager {
+final class HotKeyManager: ObservableObject {
     static let shared = HotKeyManager()
+
+    @Published private(set) var registrationError: String? = nil
 
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
@@ -57,12 +60,13 @@ final class HotKeyManager {
         )
     }
 
-    func register(option: HotkeyOption, onTrigger: @escaping () -> Void) {
+    @discardableResult
+    func register(option: HotkeyOption, onTrigger: @escaping () -> Void) -> Bool {
         unregister()
         self.handler = onTrigger
 
         let hotKeyID = EventHotKeyID(signature: OSType(0x4F524244), id: 1) // 'ORBD'
-        RegisterEventHotKey(
+        let status = RegisterEventHotKey(
             option.keyCode,
             option.modifiers,
             hotKeyID,
@@ -70,6 +74,15 @@ final class HotKeyManager {
             0,
             &hotKeyRef
         )
+
+        if status == noErr {
+            registrationError = nil
+            return true
+        } else {
+            hotKeyRef = nil
+            registrationError = "快捷键 \(option.displayName) 注册失败（可能已被其他应用占用，错误码 \(status)），请切换其他组合。"
+            return false
+        }
     }
 
     func unregister() {

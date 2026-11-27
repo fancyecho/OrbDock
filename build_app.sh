@@ -9,7 +9,13 @@ MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 ICONSET_DIR="${PROJECT_DIR}/.build/AppIcon.iconset"
 
-echo "Building ${APP_NAME} v1.0.0 (release)..."
+# Single-source version from VERSION file
+APP_VERSION="$(tr -d '[:space:]' < "${PROJECT_DIR}/VERSION")"
+# Derive numeric build version (e.g. 1.0.0 -> 10000, 1.2.3 -> 10203)
+IFS='.' read -r VER_MAJOR VER_MINOR VER_PATCH <<< "${APP_VERSION}"
+BUILD_NUMBER="$(( ${VER_MAJOR:-1} * 10000 + ${VER_MINOR:-0} * 100 + ${VER_PATCH:-0} ))"
+
+echo "Building ${APP_NAME} v${APP_VERSION} (build ${BUILD_NUMBER}, release)..."
 cd "${PROJECT_DIR}"
 swift build -c release
 
@@ -17,7 +23,9 @@ BIN_PATH="$(swift build -c release --show-bin-path)/${APP_NAME}"
 
 echo "Generating AppIcon.icns..."
 rm -rf "${ICONSET_DIR}"
-swift "${PROJECT_DIR}/scripts/generate_icon.swift" "${ICONSET_DIR}"
+ICON_GEN_BIN="${PROJECT_DIR}/.build/generate_icon"
+swiftc -O "${PROJECT_DIR}/scripts/generate_icon.swift" -o "${ICON_GEN_BIN}"
+"${ICON_GEN_BIN}" "${ICONSET_DIR}"
 
 echo "Assembling ${APP_BUNDLE}..."
 rm -rf "${APP_BUNDLE}"
@@ -26,7 +34,7 @@ cp "${BIN_PATH}" "${MACOS_DIR}/${APP_NAME}"
 chmod +x "${MACOS_DIR}/${APP_NAME}"
 iconutil -c icns "${ICONSET_DIR}" -o "${RESOURCES_DIR}/AppIcon.icns"
 
-cat > "${CONTENTS_DIR}/Info.plist" << 'EOF'
+cat > "${CONTENTS_DIR}/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -34,7 +42,7 @@ cat > "${CONTENTS_DIR}/Info.plist" << 'EOF'
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
     <key>CFBundleExecutable</key>
-    <string>OrbDock</string>
+    <string>${APP_NAME}</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
@@ -42,15 +50,15 @@ cat > "${CONTENTS_DIR}/Info.plist" << 'EOF'
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>OrbDock</string>
+    <string>${APP_NAME}</string>
     <key>CFBundleDisplayName</key>
-    <string>OrbDock</string>
+    <string>${APP_NAME}</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>100</string>
+    <string>${BUILD_NUMBER}</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -61,7 +69,13 @@ cat > "${CONTENTS_DIR}/Info.plist" << 'EOF'
 </plist>
 EOF
 
-# Ad-hoc codesign so macOS treats the bundle cleanly
-codesign --force --deep --sign - "${APP_BUNDLE}" >/dev/null 2>&1 || true
+# Sign bundle cleanly: defaults to ad-hoc ("-"), or honors SIGN_IDENTITY="Developer ID Application: ..."
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+if [ "${SIGN_IDENTITY}" = "-" ]; then
+    codesign --force --deep --sign - "${APP_BUNDLE}"
+else
+    codesign --force --deep --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"
+fi
+codesign --verify --deep --strict "${APP_BUNDLE}"
 
-echo "Built successfully: ${APP_BUNDLE}"
+echo "Built successfully: ${APP_BUNDLE} (v${APP_VERSION})"

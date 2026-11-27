@@ -29,10 +29,13 @@ struct PreferencesView: View {
     @ObservedObject var appManager = AppManager.shared
     @ObservedObject var systemDock = SystemDockManager.shared
     @ObservedObject var updater = UpdateManager.shared
+    @ObservedObject var hotKeyManager = HotKeyManager.shared
 
     @State private var selectedTab: PreferencesTab = .general
     @State private var launchAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
+    @State private var loginRequiresApproval: Bool = (SMAppService.mainApp.status == .requiresApproval)
     @State private var loginStatusNote: String? = nil
+    @State private var showResetPinsConfirmation: Bool = false
     @Namespace private var tabNamespace
 
     var body: some View {
@@ -66,7 +69,15 @@ struct PreferencesView: View {
         .onAppear {
             appManager.refresh()
             systemDock.syncStateFromSystem()
-            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+            syncLoginItemStatus()
+        }
+        .alert("重新同步系统 Dock 应用？", isPresented: $showResetPinsConfirmation) {
+            Button("重新同步", role: .destructive) {
+                appManager.importFromSystemDock()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("此操作会用当前系统原生 Dock 中的固定应用覆盖你当前的 OrbDock 固定列表与排序。")
         }
     }
 
@@ -174,6 +185,12 @@ struct PreferencesView: View {
                     }
                 }
 
+                if let hotkeyError = hotKeyManager.registrationError {
+                    Label(hotkeyError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.orange)
+                }
+
                 Picker("触控板触感反馈", selection: $settings.hapticIntensity) {
                     ForEach(HapticIntensity.allCases) { level in
                         Text(level.displayName).tag(level)
@@ -205,6 +222,20 @@ struct PreferencesView: View {
                     get: { launchAtLogin },
                     set: { toggleLaunchAtLogin($0) }
                 ))
+
+                if loginRequiresApproval {
+                    HStack {
+                        Label("需要在系统设置「登录项」中批准 OrbDock", systemImage: "exclamationmark.circle.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.orange)
+                        Spacer()
+                        Button("前往系统设置") {
+                            SMAppService.openSystemSettingsLoginItems()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
             } header: {
                 Text("行为与启动")
             } footer: {
@@ -326,7 +357,7 @@ struct PreferencesView: View {
             } footer: {
                 HStack {
                     Button("重新同步系统 Dock 应用") {
-                        appManager.importFromSystemDock()
+                        showResetPinsConfirmation = true
                     }
                     .buttonStyle(.link)
                     .font(.system(size: 11.5))
@@ -380,6 +411,12 @@ struct PreferencesView: View {
                 .padding(.vertical, 4)
 
                 Toggle("退出 OrbDock 时自动恢复原生 Dock", isOn: $settings.restoreSystemDockOnQuit)
+
+                if let dockError = systemDock.lastErrorMessage {
+                    Label(dockError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.orange)
+                }
             } header: {
                 Text("原生 Dock 接管")
             } footer: {
@@ -554,6 +591,12 @@ struct PreferencesView: View {
         return .secondary.opacity(0.4)
     }
 
+    private func syncLoginItemStatus() {
+        let status = SMAppService.mainApp.status
+        launchAtLogin = (status == .enabled)
+        loginRequiresApproval = (status == .requiresApproval)
+    }
+
     private func toggleLaunchAtLogin(_ enabled: Bool) {
         do {
             if enabled {
@@ -561,10 +604,14 @@ struct PreferencesView: View {
             } else {
                 try SMAppService.mainApp.unregister()
             }
-            launchAtLogin = (SMAppService.mainApp.status == .enabled)
-            loginStatusNote = launchAtLogin ? "已开启开机自启（建议将 OrbDock.app 拖入「应用程序」文件夹）。" : nil
+            syncLoginItemStatus()
+            if loginRequiresApproval {
+                loginStatusNote = "已在系统登记开机自启，请点击上方按钮在「系统设置 → 登录项」中允许 OrbDock。"
+            } else {
+                loginStatusNote = launchAtLogin ? "已开启开机自启（建议将 OrbDock.app 拖入「应用程序」文件夹）。" : nil
+            }
         } catch {
-            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+            syncLoginItemStatus()
             loginStatusNote = "请先将 OrbDock.app 拖入「应用程序」文件夹后再开启开机自启。"
         }
     }

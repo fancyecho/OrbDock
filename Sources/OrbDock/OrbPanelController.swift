@@ -109,9 +109,11 @@ final class OrbPanelController: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
 
     private var hoverExpandTimer: Timer?
-    private var leaveCheckTimer: Timer?
-    private var outsideSince: Date?
+    private var leaveCollapseTimer: Timer?
     private var globalClickMonitor: Any?
+    private var globalMouseMoveMonitor: Any?
+    private var localMouseMoveMonitor: Any?
+    private var screenParametersObserver: NSObjectProtocol?
     private var isContextMenuOpen: Bool = false
 
     // Stored anchor point in screen coordinates (center of the visible resting pill/orb)
@@ -134,6 +136,7 @@ final class OrbPanelController: ObservableObject {
         setupPanel()
         restoreOrInitAnchor()
         bindSettings()
+        observeScreenChanges()
         applyCollapsedFrame(animated: false)
         updateVisibilityForRestingMode()
     }
@@ -141,6 +144,34 @@ final class OrbPanelController: ObservableObject {
     deinit {
         stopExpandedMonitors()
         hoverExpandTimer?.invalidate()
+        if let screenParametersObserver {
+            NotificationCenter.default.removeObserver(screenParametersObserver)
+        }
+    }
+
+    private func observeScreenChanges() {
+        screenParametersObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleScreenParametersChanged()
+        }
+    }
+
+    private func handleScreenParametersChanged() {
+        guard let screen = activeScreen(near: restingAnchor) else { return }
+        if settings.restingMode == .autoMagnetic && settings.snapEdge != .none {
+            restingAnchor = snappedAnchor(for: restingAnchor, edge: settings.snapEdge, in: screen.visibleFrame)
+        } else {
+            restingAnchor = clampedFloatingAnchor(restingAnchor)
+        }
+        persistAnchor()
+        if isExpanded {
+            repositionExpandedPanel(animated: false)
+        } else {
+            applyCollapsedFrame(animated: false)
+        }
     }
 
     // MARK: - Resolved Adaptive Layout & Transition Anchor
@@ -263,20 +294,21 @@ final class OrbPanelController: ObservableObject {
 
     // MARK: - Anchor & Exact Geometry (Zero Shadow Clipping, Zero Empty Tail)
 
-    private func activeScreen(near point: CGPoint? = nil) -> NSScreen {
+    private func activeScreen(near point: CGPoint? = nil) -> NSScreen? {
         if let point, let match = NSScreen.screens.first(where: { $0.frame.contains(point) }) {
             return match
         }
-        return NSScreen.main ?? NSScreen.screens.first!
+        return NSScreen.main ?? NSScreen.screens.first
     }
 
     private func restoreOrInitAnchor() {
-        let screen = activeScreen()
+        guard let screen = activeScreen() else { return }
         let vf = screen.visibleFrame
         if settings.hasSavedAnchor {
             let candidate = CGPoint(x: settings.savedAnchorX, y: settings.savedAnchorY)
             if settings.restingMode == .autoMagnetic && settings.snapEdge != .none {
-                restingAnchor = snappedAnchor(for: candidate, edge: settings.snapEdge, in: activeScreen(near: candidate).visibleFrame)
+                let targetVF = activeScreen(near: candidate)?.visibleFrame ?? vf
+                restingAnchor = snappedAnchor(for: candidate, edge: settings.snapEdge, in: targetVF)
             } else {
                 restingAnchor = clampedFloatingAnchor(candidate)
             }
@@ -294,7 +326,7 @@ final class OrbPanelController: ObservableObject {
     }
 
     private func clampedFloatingAnchor(_ point: CGPoint) -> CGPoint {
-        let vf = activeScreen(near: point).visibleFrame
+        guard let vf = activeScreen(near: point)?.visibleFrame else { return point }
         let pad: CGFloat = 28
         let x = min(max(point.x, vf.minX + pad), vf.maxX - pad)
         let y = min(max(point.y, vf.minY + pad), vf.maxY - pad)
@@ -343,7 +375,9 @@ final class OrbPanelController: ObservableObject {
     }
 
     var maxPillMainLength: CGFloat {
-        let vf = activeScreen(near: restingAnchor).visibleFrame
+        guard let vf = activeScreen(near: restingAnchor)?.visibleFrame else {
+            return isVerticalPill ? 700 : 1000
+        }
         return isVerticalPill ? (vf.height - 96) : (vf.width - 110)
     }
 
@@ -384,7 +418,7 @@ final class OrbPanelController: ObservableObject {
 
     private func computeExpandedFrame(around anchor: CGPoint) -> CGRect {
         let size = expandedPanelSize()
-        let vf = activeScreen(near: anchor).visibleFrame
+        let vf = activeScreen(near: anchor)?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
         let shadow = PillMetrics.shadowInset
         let edgeVisualGap: CGFloat = 10 // Crisp 10pt visual breathing gap between glass capsule and screen edge
 
@@ -479,7 +513,8 @@ final class OrbPanelController: ObservableObject {
         appManager.refresh()
         isTemporarySummon = temporarySummon
         hoverTarget = nil
-        outsideSince = nil
+        leaveCollapseTimer?.invalidate()
+        leaveCollapseTimer = nil
 
         let anchor = customAnchor ?? restingAnchor
         let targetFrame = computeExpandedFrame(around: anchor)
@@ -650,29 +685,31 @@ final class OrbPanelController: ObservableObject {
         hoverExpandTimer?.invalidate()
 
         let rawAnchor = CGPoint(x: dragStartAnchor.x + dx, y: dragStartAnchor.y + dy)
-        let vf = activeScreen(near: currentMouse).visibleFrame
+        guard let vf = activeScreen(near: currentMouse)?.visibleFrame else { return }
         let previousEdge = settings.snapEdge
+        let nextEdge: SnapEdge
 
         if settings.restingMode == .autoMagnetic {
             if rawAnchor.x - vf.minX <= snapThreshold {
-                settings.snapEdge = .left
+                nextEdge = .left
                 restingAnchor = snappedAnchor(for: rawAnchor, edge: .left, in: vf)
             } else if vf.maxX - rawAnchor.x <= snapThreshold {
-                settings.snapEdge = .right
+                nextEdge = .right
                 restingAnchor = snappedAnchor(for: rawAnchor, edge: .right, in: vf)
             } else if rawAnchor.y - vf.minY <= snapThreshold {
-                settings.snapEdge = .bottom
+                nextEdge = .bottom
                 restingAnchor = snappedAnchor(for: rawAnchor, edge: .bottom, in: vf)
             } else {
-                settings.snapEdge = .none
+                nextEdge = .none
                 restingAnchor = clampedFloatingAnchor(rawAnchor)
             }
         } else {
-            settings.snapEdge = .none
+            nextEdge = .none
             restingAnchor = clampedFloatingAnchor(rawAnchor)
         }
 
-        if previousEdge != settings.snapEdge {
+        if previousEdge != nextEdge {
+            settings.snapEdge = nextEdge
             HapticsManager.shared.snap()
         }
 
@@ -704,24 +741,39 @@ final class OrbPanelController: ObservableObject {
             }
         }
 
-        leaveCheckTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            self?.checkCursorExit()
+        globalMouseMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged]) { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.evaluateCursorPositionForAutoCollapse()
+            }
+        }
+
+        localMouseMoveMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged]) { [weak self] event in
+            self?.evaluateCursorPositionForAutoCollapse()
+            return event
         }
     }
 
     private func stopExpandedMonitors() {
-        leaveCheckTimer?.invalidate()
-        leaveCheckTimer = nil
-        outsideSince = nil
+        leaveCollapseTimer?.invalidate()
+        leaveCollapseTimer = nil
         if let monitor = globalClickMonitor {
             NSEvent.removeMonitor(monitor)
             globalClickMonitor = nil
         }
+        if let monitor = globalMouseMoveMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalMouseMoveMonitor = nil
+        }
+        if let monitor = localMouseMoveMonitor {
+            NSEvent.removeMonitor(monitor)
+            localMouseMoveMonitor = nil
+        }
     }
 
-    private func checkCursorExit() {
+    private func evaluateCursorPositionForAutoCollapse() {
         guard isExpanded, !isContextMenuOpen else {
-            outsideSince = nil
+            leaveCollapseTimer?.invalidate()
+            leaveCollapseTimer = nil
             return
         }
 
@@ -736,14 +788,25 @@ final class OrbPanelController: ObservableObject {
         }
 
         if isInside {
-            outsideSince = nil
-        } else {
-            if let start = outsideSince {
-                if Date().timeIntervalSince(start) >= 0.22 {
-                    collapse()
+            leaveCollapseTimer?.invalidate()
+            leaveCollapseTimer = nil
+        } else if leaveCollapseTimer == nil {
+            leaveCollapseTimer = Timer.scheduledTimer(withTimeInterval: 0.22, repeats: false) { [weak self] _ in
+                guard let self else { return }
+                self.leaveCollapseTimer = nil
+                guard self.isExpanded, !self.isContextMenuOpen else { return }
+                let nowMouse = NSEvent.mouseLocation
+                let stillInside: Bool
+                if self.resolvedLayout == .radial {
+                    let center = CGPoint(x: self.visibleExpandedGlassRect.midX, y: self.visibleExpandedGlassRect.midY)
+                    let radius = self.visibleExpandedGlassRect.width / 2 + 28
+                    stillInside = hypot(nowMouse.x - center.x, nowMouse.y - center.y) <= radius
+                } else {
+                    stillInside = self.visibleExpandedGlassRect.insetBy(dx: -26, dy: -24).contains(nowMouse)
                 }
-            } else {
-                outsideSince = Date()
+                if !stillInside {
+                    self.collapse()
+                }
             }
         }
     }
@@ -764,7 +827,8 @@ final class OrbPanelController: ObservableObject {
 
     func showOverflowAndBackgroundMenu(event: NSEvent, in view: NSView) {
         isContextMenuOpen = true
-        outsideSince = nil
+        leaveCollapseTimer?.invalidate()
+        leaveCollapseTimer = nil
         appManager.refresh()
 
         let menu = NSMenu(title: "后台与更多运行中")
@@ -848,7 +912,8 @@ final class OrbPanelController: ObservableObject {
 
     func showAppContextMenu(for item: DockItem, event: NSEvent, in view: NSView) {
         isContextMenuOpen = true
-        outsideSince = nil
+        leaveCollapseTimer?.invalidate()
+        leaveCollapseTimer = nil
 
         let menu = NSMenu(title: item.name)
 

@@ -253,13 +253,15 @@ final class OrbDockSettings: ObservableObject {
         let storedDelay = defaults.object(forKey: "orbdock.hoverDelayMs") as? Int ?? 90
         let validDelays = [0, 90, 160, 260]
         self.hoverDelayMs = validDelays.contains(storedDelay) ? storedDelay : 90
-        self.hotkeyOption = HotkeyOption(rawValue: defaults.string(forKey: "orbdock.hotkeyOption") ?? "") ?? .optionGrave
+        self.hotkeyOption = HotkeyOption(rawValue: defaults.string(forKey: "orbdock.hotkeyOption") ?? "") ?? .controlGrave
         self.snapEdge = SnapEdge(rawValue: defaults.string(forKey: "orbdock.snapEdge") ?? "") ?? .right
         self.savedAnchorX = defaults.double(forKey: "orbdock.savedAnchorX")
         self.savedAnchorY = defaults.double(forKey: "orbdock.savedAnchorY")
         self.hasSavedAnchor = defaults.bool(forKey: "orbdock.hasSavedAnchor")
         self.idleOpacity = defaults.object(forKey: "orbdock.idleOpacity") as? Double ?? 0.86
-        self.maxVisibleTransient = defaults.object(forKey: "orbdock.maxVisibleTransient") as? Int ?? 5
+        let storedTransient = defaults.object(forKey: "orbdock.maxVisibleTransient") as? Int ?? 5
+        let validTransientCounts = [3, 5, 8, 50]
+        self.maxVisibleTransient = validTransientCounts.contains(storedTransient) ? storedTransient : 5
         self.dimUnlaunchedApps = defaults.object(forKey: "orbdock.dimUnlaunchedApps") as? Bool ?? true
         self.restoreSystemDockOnQuit = defaults.object(forKey: "orbdock.restoreSystemDockOnQuit") as? Bool ?? true
     }

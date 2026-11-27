@@ -48,8 +48,11 @@ final class AppManager: ObservableObject {
     private let pinnedStorageKey = "orbdock.pinnedApps.v1"
     private var pinnedRecords: [PinnedAppRecord] = []
     private var iconCache: [String: NSImage] = [:]
+    private var missingBundleLookupCache = Set<String>()
     private var lastActivatedAt: [String: Date] = [:]
     private var observers: [NSObjectProtocol] = []
+    private var runningAppsObservation: NSKeyValueObservation?
+    private var coalescedRefreshWorkItem: DispatchWorkItem?
     private var backgroundPollTimer: Timer?
 
     private init() {
@@ -64,6 +67,8 @@ final class AppManager: ObservableObject {
         for observer in observers {
             nc.removeObserver(observer)
         }
+        runningAppsObservation?.invalidate()
+        coalescedRefreshWorkItem?.cancel()
         backgroundPollTimer?.invalidate()
     }
 
@@ -86,6 +91,7 @@ final class AppManager: ObservableObject {
     }
 
     func importFromSystemDock() {
+        missingBundleLookupCache.removeAll()
         var imported: [PinnedAppRecord] = []
         var seenKeys = Set<String>()
 
@@ -157,39 +163,75 @@ final class AppManager: ObservableObject {
 
         for name in names {
             let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                guard let self else { return }
+                if name == NSWorkspace.didLaunchApplicationNotification {
+                    self.missingBundleLookupCache.removeAll()
+                }
                 if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
                     let key = app.bundleIdentifier ?? app.bundleURL?.standardizedFileURL.path
                     if let key,
                        name == NSWorkspace.didActivateApplicationNotification ||
                        name == NSWorkspace.didLaunchApplicationNotification {
-                        self?.lastActivatedAt[key] = Date()
+                        self.lastActivatedAt[key] = Date()
                     }
                 }
-                self?.refresh()
+                self.refresh()
             }
             observers.append(token)
+        }
+
+        // KVO detects accessory/background process changes immediately without fast polling
+        runningAppsObservation = NSWorkspace.shared.observe(\.runningApplications, options: [.new]) { [weak self] _, _ in
+            self?.scheduleCoalescedRefresh()
+        }
+    }
+
+    private func scheduleCoalescedRefresh() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.coalescedRefreshWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.refresh()
+            }
+            self.coalescedRefreshWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
         }
     }
 
     private func startPeriodicBackgroundSync() {
-        backgroundPollTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
+        // Light safety net for external volume mounts / activationPolicy changes;
+        // refresh() diffs before publishing so unchanged ticks trigger zero UI updates.
+        backgroundPollTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
+            self?.missingBundleLookupCache.removeAll()
             self?.refresh()
         }
     }
 
     func refresh() {
-        let selfBundleID = Bundle.main.bundleIdentifier ?? "com.orbdock.app"
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.refreshOnMain()
+            }
+            return
+        }
+        refreshOnMain()
+    }
+
+    private func refreshOnMain() {
+        let selfBundleID = Bundle.main.bundleIdentifier
         let selfPID = ProcessInfo.processInfo.processIdentifier
 
         let allRunning = NSWorkspace.shared.runningApplications.filter { app in
             if app.processIdentifier == selfPID { return false }
-            if let bid = app.bundleIdentifier, bid == selfBundleID { return false }
+            if let selfBundleID, let bid = app.bundleIdentifier, bid == selfBundleID { return false }
             return !app.isTerminated
         }
 
         let frontmost = NSWorkspace.shared.frontmostApplication
         if let frontName = frontmost?.localizedName, frontmost?.processIdentifier != selfPID {
-            activeAppName = frontName
+            if activeAppName != frontName {
+                activeAppName = frontName
+            }
             if let frontKey = frontmost?.bundleIdentifier ?? frontmost?.bundleURL?.standardizedFileURL.path {
                 lastActivatedAt[frontKey] = lastActivatedAt[frontKey] ?? Date()
             }
@@ -197,6 +239,7 @@ final class AppManager: ObservableObject {
 
         var runningByBundleID: [String: NSRunningApplication] = [:]
         var runningByPath: [String: NSRunningApplication] = [:]
+        var runningByAppBundleFromExec: [String: NSRunningApplication] = [:]
 
         for app in allRunning {
             if let bid = app.bundleIdentifier {
@@ -217,6 +260,13 @@ final class AppManager: ObservableObject {
                     runningByPath[path] = app
                 }
             }
+            if let execPath = app.executableURL?.standardizedFileURL.path,
+               let range = execPath.range(of: ".app/") {
+                let appRoot = String(execPath[..<range.upperBound].dropLast())
+                if runningByAppBundleFromExec[appRoot] == nil {
+                    runningByAppBundleFromExec[appRoot] = app
+                }
+            }
         }
 
         var matchedRunningPIDs = Set<pid_t>()
@@ -228,19 +278,15 @@ final class AppManager: ObservableObject {
             guard FileManager.default.fileExists(atPath: url.path) else { continue }
             let stdPath = url.standardizedFileURL.path
 
-            var runningApp: NSRunningApplication? = {
+            let runningApp: NSRunningApplication? = {
                 if let bid = record.bundleID, let match = runningByBundleID[bid] {
                     return match
                 }
-                return runningByPath[stdPath]
-            }()
-
-            if runningApp == nil {
-                let prefix = stdPath.hasSuffix("/") ? stdPath : stdPath + "/"
-                runningApp = allRunning.first { candidate in
-                    candidate.executableURL?.standardizedFileURL.path.hasPrefix(prefix) == true
+                if let match = runningByPath[stdPath] {
+                    return match
                 }
-            }
+                return runningByAppBundleFromExec[stdPath]
+            }()
 
             if let r = runningApp {
                 matchedRunningPIDs.insert(r.processIdentifier)
@@ -351,10 +397,15 @@ final class AppManager: ObservableObject {
 
         newUserBackground.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
 
-        DispatchQueue.main.async {
-            self.pinnedItems = newPinned
-            self.runningOnlyItems = newRunningOnly
-            self.userBackgroundItems = newUserBackground
+        // Assign synchronously and only publish when arrays actually changed
+        if pinnedItems != newPinned {
+            pinnedItems = newPinned
+        }
+        if runningOnlyItems != newRunningOnly {
+            runningOnlyItems = newRunningOnly
+        }
+        if userBackgroundItems != newUserBackground {
+            userBackgroundItems = newUserBackground
         }
     }
 
@@ -363,9 +414,11 @@ final class AppManager: ObservableObject {
         if FileManager.default.fileExists(atPath: directURL.path) {
             return directURL
         }
-        if let bid = record.bundleID,
-           let located = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
-            return located
+        if let bid = record.bundleID, !missingBundleLookupCache.contains(bid) {
+            if let located = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
+                return located
+            }
+            missingBundleLookupCache.insert(bid)
         }
         return directURL
     }
@@ -383,10 +436,10 @@ final class AppManager: ObservableObject {
         if let cached = iconCache[key] {
             return cached
         }
-        let img = NSWorkspace.shared.icon(forFile: key)
+        let img = (fallback?.copy() as? NSImage) ?? NSWorkspace.shared.icon(forFile: key)
         img.size = NSSize(width: 64, height: 64)
         iconCache[key] = img
-        return fallback ?? img
+        return img
     }
 
     // MARK: - App Actions
@@ -412,11 +465,19 @@ final class AppManager: ObservableObject {
             if app.isHidden {
                 app.unhide()
             }
-            app.activate(options: [.activateAllWindows])
-            if item.isActive || item.isBackgroundOnly {
-                let config = NSWorkspace.OpenConfiguration()
-                config.activates = true
-                NSWorkspace.shared.openApplication(at: item.appURL, configuration: config, completionHandler: nil)
+            // Using NSWorkspace.openApplication works reliably under macOS 14+ cooperative
+            // activation from non-activating panels and also sends reopen (re-showing closed windows).
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: item.appURL, configuration: config) { [weak self] _, error in
+                if error != nil {
+                    DispatchQueue.main.async {
+                        app.activate(options: [.activateAllWindows])
+                    }
+                }
+                DispatchQueue.main.async {
+                    self?.refresh()
+                }
             }
         } else {
             let config = NSWorkspace.OpenConfiguration()
@@ -432,10 +493,7 @@ final class AppManager: ObservableObject {
     func togglePin(_ item: DockItem) {
         if item.isPinned {
             pinnedRecords.removeAll { record in
-                if let bid = item.bundleID, let rBid = record.bundleID {
-                    return bid == rBid
-                }
-                return URL(fileURLWithPath: record.path).standardizedFileURL == item.appURL.standardizedFileURL
+                matchesRecord(record, item: item)
             }
         } else {
             let record = PinnedAppRecord(
@@ -449,12 +507,7 @@ final class AppManager: ObservableObject {
     }
 
     func movePinnedItem(_ item: DockItem, offset: Int) {
-        guard let index = pinnedRecords.firstIndex(where: { record in
-            if let bid = item.bundleID, let rBid = record.bundleID {
-                return bid == rBid
-            }
-            return URL(fileURLWithPath: record.path).standardizedFileURL == item.appURL.standardizedFileURL
-        }) else { return }
+        guard let index = pinnedRecords.firstIndex(where: { matchesRecord($0, item: item) }) else { return }
 
         let target = index + offset
         guard target >= 0 && target < pinnedRecords.count else { return }
@@ -464,16 +517,29 @@ final class AppManager: ObservableObject {
         refresh()
     }
 
+    /// Reorders visible pinned items directly inside `pinnedRecords`, preserving any
+    /// temporarily offline/unmounted records and their original bundleID metadata intact.
     func movePinned(fromOffsets source: IndexSet, toOffset destination: Int) {
-        // Map visible pinnedItems indices back to pinnedRecords
-        let validRecords: [PinnedAppRecord] = pinnedItems.map {
-            PinnedAppRecord(bundleID: $0.bundleID, path: $0.appURL.standardizedFileURL.path)
+        let visibleRecordIndices: [Int] = pinnedItems.compactMap { item in
+            pinnedRecords.firstIndex { matchesRecord($0, item: item) }
         }
-        var updated = validRecords
-        updated.move(fromOffsets: source, toOffset: destination)
-        pinnedRecords = updated
+        guard visibleRecordIndices.count == pinnedItems.count else { return }
+
+        var reorderedVisible = visibleRecordIndices.map { pinnedRecords[$0] }
+        reorderedVisible.move(fromOffsets: source, toOffset: destination)
+
+        for (slot, originalRecordIndex) in visibleRecordIndices.enumerated() {
+            pinnedRecords[originalRecordIndex] = reorderedVisible[slot]
+        }
         savePinnedRecords()
         refresh()
+    }
+
+    private func matchesRecord(_ record: PinnedAppRecord, item: DockItem) -> Bool {
+        if let bid = item.bundleID, let rBid = record.bundleID {
+            return bid == rBid
+        }
+        return URL(fileURLWithPath: record.path).standardizedFileURL == item.appURL.standardizedFileURL
     }
 
     func hideApp(_ item: DockItem) {
@@ -501,7 +567,7 @@ final class AppManager: ObservableObject {
     }
 
     func promptAndPinApp() {
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         let panel = NSOpenPanel()
         panel.title = "选择要固定并监控的应用（支持常规与菜单栏应用）"
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
@@ -511,6 +577,7 @@ final class AppManager: ObservableObject {
         panel.canChooseFiles = true
 
         if panel.runModal() == .OK {
+            missingBundleLookupCache.removeAll()
             for url in panel.urls {
                 let standardized = url.standardizedFileURL
                 let bid = Bundle(url: standardized)?.bundleIdentifier

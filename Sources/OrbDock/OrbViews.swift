@@ -255,19 +255,22 @@ final class DragHandleNSView: NSView {
         trackingAreaRef = area
     }
 
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .openHand)
+    }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseEntered(with event: NSEvent) {
-        NSCursor.openHand.push()
         onHoverChanged?(true)
     }
     override func mouseExited(with event: NSEvent) {
-        NSCursor.pop()
         onHoverChanged?(false)
     }
     override func mouseDown(with event: NSEvent) {
         NSCursor.closedHand.push()
+        defer { NSCursor.pop() }
         onStartDragSession?()
-        NSCursor.pop()
     }
 }
 
@@ -371,8 +374,7 @@ struct OrbRootView: View {
             } else {
                 CollapsedOrbView(
                     controller: controller,
-                    settings: settings,
-                    appManager: appManager
+                    settings: settings
                 )
                 .transition(.opacity)
             }
@@ -387,7 +389,6 @@ struct OrbRootView: View {
 struct CollapsedOrbView: View {
     @ObservedObject var controller: OrbPanelController
     @ObservedObject var settings: OrbDockSettings
-    @ObservedObject var appManager: AppManager
 
     var body: some View {
         let edge = controller.effectiveSnapEdge
@@ -491,10 +492,19 @@ struct CollapsedOrbView: View {
 
 // MARK: - Compact Pill Launcher View (Zero Skew, Drag Grip Inside Expanded State, Crisp Liquid Glass)
 
+private struct PillScrollOffsetKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
 struct CompactPillLauncherView: View {
     @ObservedObject var controller: OrbPanelController
     @ObservedObject var settings: OrbDockSettings
     @ObservedObject var appManager: AppManager
+
+    @State private var pillScrollOffset: CGFloat = 0
 
     var body: some View {
         let vertical = controller.isVerticalPill
@@ -541,7 +551,7 @@ struct CompactPillLauncherView: View {
                     pinnedCount: pinnedCount,
                     transientCount: transientCount,
                     showDragHandle: controller.showPillDragHandle
-                )
+                ) - (controller.pillNeedsScroll ? pillScrollOffset : 0)
                 let clampedTopY = min(max(rawCenterY - tooltipHeight / 2, 4), max(4, pillHeight - tooltipHeight - 4))
 
                 floatingTooltipPill(for: target)
@@ -569,7 +579,7 @@ struct CompactPillLauncherView: View {
                         pinnedCount: pinnedCount,
                         transientCount: transientCount,
                         showDragHandle: controller.showPillDragHandle
-                    )
+                    ) - (controller.pillNeedsScroll ? pillScrollOffset : 0)
                     floatingTooltipPill(for: target)
                         .fixedSize()
                         .position(x: min(max(centerX, 82), max(82, pillWidth - 82)), y: 18)
@@ -676,9 +686,23 @@ struct CompactPillLauncherView: View {
             if controller.pillNeedsScroll {
                 ScrollView(vertical ? .vertical : .horizontal, showsIndicators: false) {
                     contentStack
+                        .background(
+                            GeometryReader { proxy in
+                                let origin = proxy.frame(in: .named("orbPillScroll"))
+                                Color.clear.preference(
+                                    key: PillScrollOffsetKey.self,
+                                    value: vertical ? -origin.minY : -origin.minX
+                                )
+                            }
+                        )
+                }
+                .coordinateSpace(name: "orbPillScroll")
+                .onPreferenceChange(PillScrollOffsetKey.self) { offset in
+                    pillScrollOffset = max(0, offset)
                 }
             } else {
                 contentStack
+                    .onAppear { pillScrollOffset = 0 }
             }
         }
         .frame(

@@ -22,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         setupMenuBar()
         setupHotKey()
+        systemDock.reconcileOnLaunch()
         UpdateManager.shared.checkOnLaunchIfNeeded()
 
         settings.$hotkeyOption
@@ -34,8 +35,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if settings.restoreSystemDockOnQuit && systemDock.isSystemDockHidden {
-            systemDock.restoreSynchronouslyIfHidden()
+        guard !UpdateManager.shared.isTerminatingForUpdate else { return }
+        if settings.restoreSystemDockOnQuit {
+            systemDock.restoreSynchronouslyIfNeeded()
         }
     }
 
@@ -57,7 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
     }
 
-    /// Custom Retina vector template icon: open orbital arc + floating core + orbiting satellite dot.
+    /// Custom Retina vector template icon matching the Orbit app icon: open ring + orb at 1:30.
     private func makeCustomMenuBarIcon() -> NSImage {
         let size = NSSize(width: 18, height: 18)
         let image = NSImage(size: size, flipped: false) { rect in
@@ -66,41 +68,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ctx.setShouldAntialias(true)
 
             let center = CGPoint(x: rect.midX, y: rect.midY)
-            let ringRadius: CGFloat = 6.7
+            let ringRadius: CGFloat = 5.8
+            let orbAngle: CGFloat = .pi * 0.25
+            let gapHalfAngle: CGFloat = 0.72
 
-            // Open orbital arc (leaves an intentional crisp gap at upper-right for the satellite dot)
+            // Open orbital ring with rounded ends cradling the orb opening at 1:30
             ctx.setStrokeColor(NSColor.black.cgColor)
-            ctx.setLineWidth(1.65)
+            ctx.setLineWidth(2.15)
             ctx.setLineCap(.round)
             ctx.addArc(
                 center: center,
                 radius: ringRadius,
-                startAngle: .pi * 0.42,
-                endAngle: .pi * 1.98,
+                startAngle: orbAngle + gapHalfAngle,
+                endAngle: orbAngle - gapHalfAngle + .pi * 2,
                 clockwise: false
             )
             ctx.strokePath()
 
-            // Center floating orb core
+            // Floating orb nestled cleanly in the upper-right opening
             ctx.setFillColor(NSColor.black.cgColor)
-            let coreR: CGFloat = 2.55
+            let orbX = center.x + cos(orbAngle) * ringRadius
+            let orbY = center.y + sin(orbAngle) * ringRadius
+            let orbR: CGFloat = 2.15
             ctx.fillEllipse(in: CGRect(
-                x: center.x - coreR,
-                y: center.y - coreR,
-                width: coreR * 2,
-                height: coreR * 2
-            ))
-
-            // Tiny orbiting satellite nestled right in the upper-right arc opening
-            let satAngle: CGFloat = .pi * 0.21
-            let satX = center.x + cos(satAngle) * ringRadius
-            let satY = center.y + sin(satAngle) * ringRadius
-            let satR: CGFloat = 1.65
-            ctx.fillEllipse(in: CGRect(
-                x: satX - satR,
-                y: satY - satR,
-                width: satR * 2,
-                height: satR * 2
+                x: orbX - orbR,
+                y: orbY - orbR,
+                width: orbR * 2,
+                height: orbR * 2
             ))
 
             return true
@@ -111,7 +105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func openPreferencesWindow() {
         if let window = preferencesWindow {
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
             window.makeKeyAndOrderFront(nil)
             return
         }
@@ -119,7 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let hosting = NSHostingController(rootView: PreferencesView())
         let window = NSWindow(contentViewController: hosting)
         window.title = "OrbDock"
-        window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+        window.styleMask = [.titled, .closable, .fullSizeContentView]
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.isMovableByWindowBackground = true
@@ -127,7 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         window.center()
 
         preferencesWindow = window
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         window.makeKeyAndOrderFront(nil)
     }
 
@@ -136,7 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         systemDock.syncStateFromSystem()
         menu.removeAllItems()
 
-        let header = NSMenuItem(title: "OrbDock 1.0", action: nil, keyEquivalent: "")
+        let header = NSMenuItem(title: "OrbDock \(UpdateManager.shared.currentVersion)", action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
 
