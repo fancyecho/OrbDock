@@ -1,0 +1,9 @@
+.DS_Store
+.build/
+.swiftpm/
+OrbDock.app/
+dist/
+*.dmg
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
