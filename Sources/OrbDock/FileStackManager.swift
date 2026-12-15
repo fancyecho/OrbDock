@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import Combine
 import Foundation
 import QuickLookThumbnailing
@@ -51,6 +52,8 @@ final class FileStackManager: ObservableObject {
     private var iconCache: [URL: NSImage] = [:]
     private var requestedThumbnails = Set<URL>()
     private var trashKnownFull = false
+    private var lastTrashProbe: Date = .distantPast
+    private static let trashProbeInterval: TimeInterval = 3
 
     private init() {}
 
@@ -221,20 +224,58 @@ final class FileStackManager: ObservableObject {
 
     // MARK: - Trash
 
-    /// ~/.Trash is privacy-protected; when it cannot be read the tile simply shows the
-    /// state OrbDock itself last produced.
+    /// Works out whether the Trash holds anything, without ever triggering a permission prompt:
+    /// ~/.Trash is readable only with Full Disk Access; otherwise Finder is asked, but only if the
+    /// user has already allowed OrbDock to control Finder (e.g. by emptying the Trash once).
+    /// Failing both, the tile keeps the state OrbDock itself last produced.
     func refreshTrash() {
-        guard let trash = trashURL else { return }
+        guard let trash = trashURL, Date().timeIntervalSince(lastTrashProbe) >= Self.trashProbeInterval else { return }
+        lastTrashProbe = Date()
         ioQueue.async { [weak self] in
-            let contents = try? FileManager.default.contentsOfDirectory(atPath: trash.path)
+            let full: Bool?
+            if let contents = try? FileManager.default.contentsOfDirectory(atPath: trash.path) {
+                full = !contents.filter { $0 != ".DS_Store" }.isEmpty
+            } else if Self.isFinderAutomationAuthorized() {
+                full = Self.finderTrashItemCount().map { $0 > 0 }
+            } else {
+                full = nil
+            }
             DispatchQueue.main.async {
                 guard let self else { return }
-                let full = contents.map { !$0.filter { $0 != ".DS_Store" }.isEmpty } ?? self.trashKnownFull
-                if self.isTrashFull != full {
-                    self.isTrashFull = full
+                if let full { self.trashKnownFull = full }
+                let resolved = full ?? self.trashKnownFull
+                if self.isTrashFull != resolved {
+                    self.isTrashFull = resolved
                 }
             }
         }
+    }
+
+    /// Checks the Automation grant for Finder without asking the user.
+    private static func isFinderAutomationAuthorized() -> Bool {
+        var target = AEAddressDesc()
+        let bundleID = "com.apple.finder"
+        let created = bundleID.withCString { pointer in
+            AECreateDesc(DescType(typeApplicationBundleID), pointer, strlen(pointer), &target)
+        }
+        guard created == noErr else { return false }
+        defer { AEDisposeDesc(&target) }
+        let status = AEDeterminePermissionToAutomateTarget(&target, AEEventClass(typeWildCard), AEEventID(typeWildCard), false)
+        return status == noErr
+    }
+
+    private static func finderTrashItemCount() -> Int? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", "tell application \"Finder\" to count items of trash"]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return nil }
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return nil }
+        let text = String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        return Int(text.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     // MARK: - Actions
@@ -276,6 +317,7 @@ final class FileStackManager: ObservableObject {
                     self.trashKnownFull = false
                     self.isTrashFull = false
                 }
+                self.lastTrashProbe = .distantPast
                 self.refreshTrash()
                 completion(succeeded)
             }

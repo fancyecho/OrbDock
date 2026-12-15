@@ -460,6 +460,9 @@ struct RunningLight: View {
     let iconSize: CGFloat
 
     @SwiftUI.State private var breathe = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var isDark: Bool { colorScheme == .dark }
 
     var body: some View {
         let vertical = edge.isVertical
@@ -483,10 +486,10 @@ struct RunningLight: View {
                 .frame(width: vertical ? 4 : coreLength, height: vertical ? coreLength : 4)
                 .overlay {
                     if state == .hidden {
-                        Capsule().strokeBorder(Color.primary.opacity(0.55), lineWidth: 1)
+                        Capsule().strokeBorder(neutral.opacity(isDark ? 0.55 : 0.32), lineWidth: 1)
                     }
                 }
-                .shadow(color: glowColor.opacity(state == .active ? 0.7 : 0.35), radius: state == .active ? 4 : 2)
+                .shadow(color: glowColor.opacity(haloOpacity), radius: state == .active ? 4 : 2)
         }
         .opacity(state == .off ? 0 : (breathe ? 0.45 : 1))
         .scaleEffect(breathe ? 1.25 : 1)
@@ -495,26 +498,40 @@ struct RunningLight: View {
         .onChange(of: state) { _, _ in updateBreathing() }
     }
 
+    /// Light on a dark Dock, a soft graphite on a light one — pure black read as harsh.
+    private var neutral: Color {
+        isDark ? .white : .black
+    }
+
     private var glowColor: Color {
-        state == .active || state == .launching ? .accentColor : .primary
+        state == .active || state == .launching ? .accentColor : neutral
     }
 
     private var coreColor: Color {
         switch state {
-        case .off: return .clear
+        case .off, .hidden: return .clear
         case .active, .launching: return .accentColor
-        case .running: return Color.primary.opacity(0.78)
-        case .hidden: return Color.clear
+        case .running: return neutral.opacity(isDark ? 0.78 : 0.42)
         }
     }
 
     private var poolOpacity: Double {
         switch state {
         case .off: return 0
-        case .active: return 0.42
-        case .launching: return 0.36
-        case .running: return 0.16
-        case .hidden: return 0.08
+        case .active: return isDark ? 0.42 : 0.30
+        case .launching: return isDark ? 0.36 : 0.26
+        case .running: return isDark ? 0.16 : 0.05
+        case .hidden: return isDark ? 0.08 : 0.03
+        }
+    }
+
+    /// A glow reads as light in the dark; in the light it reads as a smudge, so only colour glows.
+    private var haloOpacity: Double {
+        switch state {
+        case .active: return 0.7
+        case .launching: return 0.45
+        case .running, .hidden: return isDark ? 0.35 : 0
+        case .off: return 0
         }
     }
 
@@ -692,9 +709,20 @@ private struct TrashTileView: View {
     }
 
     private var trashIcon: NSImage {
-        let name = isFull ? NSImage.trashFullName : NSImage.trashEmptyName
-        return NSImage(named: name) ?? NSImage()
+        isFull ? SystemTrashIcons.full : SystemTrashIcons.empty
     }
+}
+
+/// The Trash icons Finder and the system Dock use: a white, translucent glass bin (with papers
+/// when full). `NSImage.trashEmptyName` resolves to a dark variant instead, which looked black in
+/// both appearances.
+enum SystemTrashIcons {
+    private static let resources = "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/"
+
+    static let empty: NSImage = NSImage(contentsOfFile: resources + "TrashIcon.icns")
+        ?? NSImage(named: NSImage.trashEmptyName) ?? NSImage()
+    static let full: NSImage = NSImage(contentsOfFile: resources + "FullTrashIcon.icns")
+        ?? NSImage(named: NSImage.trashFullName) ?? NSImage()
 }
 
 // MARK: - Overlays
