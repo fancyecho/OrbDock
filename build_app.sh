@@ -65,6 +65,8 @@ cat > "${CONTENTS_DIR}/Info.plist" << EOF
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>OrbDock 会在 Dock 中显示“下载”堆栈，需要读取“下载”文件夹里最近的文件。</string>
 </dict>
 </plist>
 EOF

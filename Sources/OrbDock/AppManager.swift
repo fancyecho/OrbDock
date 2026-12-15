@@ -8,58 +8,57 @@ struct PinnedAppRecord: Codable, Equatable {
     let path: String
 }
 
+/// Source of truth for every app the Dock shows: pinned apps, running apps (in launch order,
+/// like the native Dock), and background / menu-bar apps for the tray.
 final class AppManager: ObservableObject {
     static let shared = AppManager()
 
     @Published private(set) var pinnedItems: [DockItem] = []
+    /// Running regular apps that are not pinned, in the order they were launched.
     @Published private(set) var runningOnlyItems: [DockItem] = []
-    @Published private(set) var userBackgroundItems: [DockItem] = []
-    @Published private(set) var activeAppName: String = ""
+    /// Running menu-bar / background apps (not pinned, not hidden by the user).
+    @Published private(set) var trayItems: [DockItem] = []
+    /// Apps the user just launched from the Dock and that have not finished starting.
+    @Published private(set) var launchingIDs: Set<String> = []
 
     private let settings = OrbDockSettings.shared
-
-    var visibleRunningOnlyItems: [DockItem] {
-        let cap = max(1, settings.maxVisibleTransient)
-        return Array(runningOnlyItems.prefix(cap))
-    }
-
-    var overflowRunningOnlyItems: [DockItem] {
-        let cap = max(1, settings.maxVisibleTransient)
-        guard runningOnlyItems.count > cap else { return [] }
-        return Array(runningOnlyItems.dropFirst(cap))
-    }
-
-    var displayedItems: [DockItem] {
-        pinnedItems + visibleRunningOnlyItems
-    }
-
-    var totalRunningRegularCount: Int {
-        pinnedItems.filter { $0.isRunning && !$0.isBackgroundOnly }.count + runningOnlyItems.count
-    }
-
-    var totalRunningBackgroundCount: Int {
-        pinnedItems.filter { $0.isRunning && $0.isBackgroundOnly }.count + userBackgroundItems.count
-    }
-
-    var totalRunningCount: Int {
-        pinnedItems.filter(\.isRunning).count + runningOnlyItems.count
-    }
+    private let accessibility = AccessibilityService.shared
 
     private let pinnedStorageKey = "orbdock.pinnedApps.v1"
     private var pinnedRecords: [PinnedAppRecord] = []
     private var iconCache: [String: NSImage] = [:]
     private var missingBundleLookupCache = Set<String>()
-    private var lastActivatedAt: [String: Date] = [:]
+    /// Order in which running apps first appeared; drives the running section's stable order.
+    private var appearanceOrder: [String: Int] = [:]
+    private var nextAppearanceIndex = 0
+    private var launchTimeouts: [String: DispatchWorkItem] = [:]
     private var observers: [NSObjectProtocol] = []
     private var runningAppsObservation: NSKeyValueObservation?
     private var coalescedRefreshWorkItem: DispatchWorkItem?
     private var backgroundPollTimer: Timer?
+    private var cancellables = Set<AnyCancellable>()
+
+    var allItems: [DockItem] {
+        pinnedItems + runningOnlyItems + trayItems
+    }
+
+    func item(withID id: String) -> DockItem? {
+        pinnedItems.first { $0.id == id }
+            ?? runningOnlyItems.first { $0.id == id }
+            ?? trayItems.first { $0.id == id }
+    }
 
     private init() {
         loadPinnedRecords()
         refresh()
         observeWorkspaceNotifications()
         startPeriodicBackgroundSync()
+
+        settings.$hiddenTrayIDs
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.refresh() }
+            .store(in: &cancellables)
     }
 
     deinit {
@@ -98,8 +97,7 @@ final class AppManager: ObservableObject {
         func appendIfValid(url: URL) {
             let standardized = url.standardizedFileURL
             guard FileManager.default.fileExists(atPath: standardized.path) else { return }
-            let bundle = Bundle(url: standardized)
-            let bundleID = bundle?.bundleIdentifier
+            let bundleID = Bundle(url: standardized)?.bundleIdentifier
             let key = bundleID ?? standardized.path
             guard !seenKeys.contains(key) else { return }
             seenKeys.insert(key)
@@ -140,10 +138,6 @@ final class AppManager: ObservableObject {
             }
         }
 
-        if imported.count > 12 {
-            imported = Array(imported.prefix(12))
-        }
-
         pinnedRecords = imported
         savePinnedRecords()
         refresh()
@@ -166,13 +160,8 @@ final class AppManager: ObservableObject {
                 guard let self else { return }
                 if name == NSWorkspace.didLaunchApplicationNotification {
                     self.missingBundleLookupCache.removeAll()
-                }
-                if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
-                    let key = app.bundleIdentifier ?? app.bundleURL?.standardizedFileURL.path
-                    if let key,
-                       name == NSWorkspace.didActivateApplicationNotification ||
-                       name == NSWorkspace.didLaunchApplicationNotification {
-                        self.lastActivatedAt[key] = Date()
+                    if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                        self.finishLaunching(app)
                     }
                 }
                 self.refresh()
@@ -180,7 +169,7 @@ final class AppManager: ObservableObject {
             observers.append(token)
         }
 
-        // KVO detects accessory/background process changes immediately without fast polling
+        // KVO detects accessory/background process changes immediately without fast polling.
         runningAppsObservation = NSWorkspace.shared.observe(\.runningApplications, options: [.new]) { [weak self] _, _ in
             self?.scheduleCoalescedRefresh()
         }
@@ -205,6 +194,7 @@ final class AppManager: ObservableObject {
             self?.missingBundleLookupCache.removeAll()
             self?.refresh()
         }
+        backgroundPollTimer?.tolerance = 2.0
     }
 
     func refresh() {
@@ -217,6 +207,7 @@ final class AppManager: ObservableObject {
         refreshOnMain()
     }
 
+    // swiftlint:disable:next function_body_length
     private func refreshOnMain() {
         let selfBundleID = Bundle.main.bundleIdentifier
         let selfPID = ProcessInfo.processInfo.processIdentifier
@@ -226,16 +217,7 @@ final class AppManager: ObservableObject {
             if let selfBundleID, let bid = app.bundleIdentifier, bid == selfBundleID { return false }
             return !app.isTerminated
         }
-
         let frontmost = NSWorkspace.shared.frontmostApplication
-        if let frontName = frontmost?.localizedName, frontmost?.processIdentifier != selfPID {
-            if activeAppName != frontName {
-                activeAppName = frontName
-            }
-            if let frontKey = frontmost?.bundleIdentifier ?? frontmost?.bundleURL?.standardizedFileURL.path {
-                lastActivatedAt[frontKey] = lastActivatedAt[frontKey] ?? Date()
-            }
-        }
 
         var runningByBundleID: [String: NSRunningApplication] = [:]
         var runningByPath: [String: NSRunningApplication] = [:]
@@ -298,115 +280,129 @@ final class AppManager: ObservableObject {
             matchedKeys.insert(id)
             matchedKeys.insert(stdPath)
 
-            let name = runningApp?.localizedName ?? displayName(for: url)
-            let icon = cachedIcon(for: url, fallback: runningApp?.icon)
-            let isBackgroundOnly = runningApp != nil && runningApp?.activationPolicy != .regular
-
-            newPinned.append(
-                DockItem(
-                    id: id,
-                    bundleID: record.bundleID ?? runningApp?.bundleIdentifier,
-                    name: name,
-                    appURL: url,
-                    isPinned: true,
-                    isRunning: runningApp != nil,
-                    isActive: runningApp != nil && runningApp?.processIdentifier == frontmost?.processIdentifier,
-                    isHidden: runningApp?.isHidden ?? false,
-                    isBackgroundOnly: isBackgroundOnly,
-                    pid: runningApp?.processIdentifier,
-                    icon: icon
-                )
-            )
+            newPinned.append(makeItem(
+                id: id,
+                bundleID: record.bundleID ?? runningApp?.bundleIdentifier,
+                url: url,
+                runningApp: runningApp,
+                frontmost: frontmost,
+                isPinned: true
+            ))
         }
 
-        var newRunningOnly: [DockItem] = []
+        var regularRunning: [(id: String, app: NSRunningApplication, url: URL)] = []
         var seenRunningIDs = Set<String>()
-
         for app in allRunning where app.activationPolicy == .regular {
             guard !matchedRunningPIDs.contains(app.processIdentifier),
                   let url = app.bundleURL?.standardizedFileURL else { continue }
             let id = app.bundleIdentifier ?? url.path
             guard !matchedKeys.contains(id), !seenRunningIDs.contains(id) else { continue }
             seenRunningIDs.insert(id)
-
-            let name = app.localizedName ?? displayName(for: url)
-            let icon = cachedIcon(for: url, fallback: app.icon)
-
-            newRunningOnly.append(
-                DockItem(
-                    id: id,
-                    bundleID: app.bundleIdentifier,
-                    name: name,
-                    appURL: url,
-                    isPinned: false,
-                    isRunning: true,
-                    isActive: app.processIdentifier == frontmost?.processIdentifier,
-                    isHidden: app.isHidden,
-                    isBackgroundOnly: false,
-                    pid: app.processIdentifier,
-                    icon: icon
-                )
-            )
+            regularRunning.append((id, app, url))
         }
 
-        newRunningOnly.sort { lhs, rhs in
-            if lhs.isActive != rhs.isActive { return lhs.isActive }
-            let lDate = lastActivatedAt[lhs.id] ?? .distantPast
-            let rDate = lastActivatedAt[rhs.id] ?? .distantPast
-            if lDate != rDate { return lDate > rDate }
-            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        let orderedIDs = assignAppearanceOrder(
+            running: regularRunning.map { ($0.id, $0.app.launchDate) },
+            alsoRunning: Set(newPinned.filter(\.isRunning).map(\.id))
+        )
+        let runningByID = Dictionary(uniqueKeysWithValues: regularRunning.map { ($0.id, $0) })
+        let newRunningOnly: [DockItem] = orderedIDs.compactMap { id in
+            guard let entry = runningByID[id] else { return nil }
+            return makeItem(
+                id: id,
+                bundleID: entry.app.bundleIdentifier,
+                url: entry.url,
+                runningApp: entry.app,
+                frontmost: frontmost,
+                isPinned: false
+            )
         }
 
         let homeAppsPrefix = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Applications").standardizedFileURL.path + "/"
-        var newUserBackground: [DockItem] = []
-        var seenBgIDs = Set<String>()
+        let hiddenTray = Set(settings.hiddenTrayIDs)
+        var newTray: [DockItem] = []
+        var seenTrayIDs = Set<String>()
 
         for app in allRunning where app.activationPolicy == .accessory {
             guard !matchedRunningPIDs.contains(app.processIdentifier),
                   let url = app.bundleURL?.standardizedFileURL else { continue }
             let path = url.path
-
             let inUserApps = path.hasPrefix("/Applications/") || path.hasPrefix(homeAppsPrefix)
-            guard inUserApps else { continue }
-            guard !path.contains(".app/Contents/") else { continue }
+            guard inUserApps, !path.contains(".app/Contents/") else { continue }
 
             let id = app.bundleIdentifier ?? path
-            guard !matchedKeys.contains(id), !seenRunningIDs.contains(id), !seenBgIDs.contains(id) else { continue }
-            seenBgIDs.insert(id)
+            guard !matchedKeys.contains(id), !seenRunningIDs.contains(id),
+                  !seenTrayIDs.contains(id), !hiddenTray.contains(id) else { continue }
+            seenTrayIDs.insert(id)
 
-            let name = app.localizedName ?? displayName(for: url)
-            let icon = cachedIcon(for: url, fallback: app.icon)
+            newTray.append(makeItem(
+                id: id,
+                bundleID: app.bundleIdentifier,
+                url: url,
+                runningApp: app,
+                frontmost: frontmost,
+                isPinned: false
+            ))
+        }
+        newTray.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
 
-            newUserBackground.append(
-                DockItem(
-                    id: id,
-                    bundleID: app.bundleIdentifier,
-                    name: name,
-                    appURL: url,
-                    isPinned: false,
-                    isRunning: true,
-                    isActive: false,
-                    isHidden: app.isHidden,
-                    isBackgroundOnly: true,
-                    pid: app.processIdentifier,
-                    icon: icon
-                )
-            )
-        }
+        if pinnedItems != newPinned { pinnedItems = newPinned }
+        if runningOnlyItems != newRunningOnly { runningOnlyItems = newRunningOnly }
+        if trayItems != newTray { trayItems = newTray }
 
-        newUserBackground.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        let runningIDs = Set(newPinned.filter(\.isRunning).map(\.id))
+            .union(newRunningOnly.map(\.id))
+            .union(newTray.map(\.id))
+        let finished = launchingIDs.intersection(runningIDs)
+        if !finished.isEmpty {
+            finished.forEach(clearLaunching)
+        }
+    }
 
-        // Assign synchronously and only publish when arrays actually changed
-        if pinnedItems != newPinned {
-            pinnedItems = newPinned
+    private func makeItem(
+        id: String,
+        bundleID: String?,
+        url: URL,
+        runningApp: NSRunningApplication?,
+        frontmost: NSRunningApplication?,
+        isPinned: Bool
+    ) -> DockItem {
+        DockItem(
+            id: id,
+            bundleID: bundleID,
+            name: runningApp?.localizedName ?? displayName(for: url),
+            appURL: url,
+            isPinned: isPinned,
+            isRunning: runningApp != nil,
+            isActive: runningApp != nil && runningApp?.processIdentifier == frontmost?.processIdentifier,
+            isHidden: runningApp?.isHidden ?? false,
+            isBackgroundOnly: runningApp != nil && runningApp?.activationPolicy != .regular,
+            pid: runningApp?.processIdentifier,
+            icon: cachedIcon(for: url, fallback: runningApp?.icon)
+        )
+    }
+
+    /// Keeps the running section in a stable, launch-ordered sequence. Newly seen apps are
+    /// appended (ties broken by launch date); apps that quit lose their slot, so a relaunch
+    /// lands at the end — exactly like the native Dock.
+    private func assignAppearanceOrder(
+        running: [(id: String, launchDate: Date?)],
+        alsoRunning: Set<String>
+    ) -> [String] {
+        let alive = Set(running.map(\.id)).union(alsoRunning)
+        appearanceOrder = appearanceOrder.filter { alive.contains($0.key) }
+
+        let newcomers = running
+            .filter { appearanceOrder[$0.id] == nil }
+            .sorted { ($0.launchDate ?? .distantFuture) < ($1.launchDate ?? .distantFuture) }
+        for newcomer in newcomers {
+            appearanceOrder[newcomer.id] = nextAppearanceIndex
+            nextAppearanceIndex += 1
         }
-        if runningOnlyItems != newRunningOnly {
-            runningOnlyItems = newRunningOnly
-        }
-        if userBackgroundItems != newUserBackground {
-            userBackgroundItems = newUserBackground
-        }
+        return running
+            .map(\.id)
+            .sorted { (appearanceOrder[$0] ?? .max) < (appearanceOrder[$1] ?? .max) }
     }
 
     private func resolveURL(for record: PinnedAppRecord) -> URL {
@@ -436,18 +432,44 @@ final class AppManager: ObservableObject {
         if let cached = iconCache[key] {
             return cached
         }
-        let img = (fallback?.copy() as? NSImage) ?? NSWorkspace.shared.icon(forFile: key)
-        img.size = NSSize(width: 64, height: 64)
+        let img = NSWorkspace.shared.icon(forFile: key)
+        if img.representations.isEmpty, let fallback {
+            iconCache[key] = fallback
+            return fallback
+        }
         iconCache[key] = img
         return img
     }
 
+    // MARK: - Launch Tracking
+
+    private func markLaunching(_ item: DockItem) {
+        guard !item.isRunning else { return }
+        launchingIDs.insert(item.id)
+        launchTimeouts[item.id]?.cancel()
+        let timeout = DispatchWorkItem { [weak self] in self?.clearLaunching(item.id) }
+        launchTimeouts[item.id] = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: timeout)
+    }
+
+    private func finishLaunching(_ app: NSRunningApplication) {
+        let candidates = [app.bundleIdentifier, app.bundleURL?.standardizedFileURL.path].compactMap { $0 }
+        for id in candidates where launchingIDs.contains(id) {
+            clearLaunching(id)
+        }
+    }
+
+    private func clearLaunching(_ id: String) {
+        launchTimeouts[id]?.cancel()
+        launchTimeouts[id] = nil
+        launchingIDs.remove(id)
+    }
+
     // MARK: - App Actions
 
+    /// Click on an app tile. Mirrors the native Dock: ⌘ reveals in Finder, ⌥ hides a running app,
+    /// otherwise the app is activated (sending a reopen event so closed windows come back).
     func activateOrLaunch(_ item: DockItem, modifiers: NSEvent.ModifierFlags = []) {
-        // Native macOS Dock conventions:
-        // Command+Click -> Reveal in Finder
-        // Option+Click on running app -> Hide it
         if modifiers.contains(.command) {
             revealInFinder(item)
             return
@@ -457,7 +479,12 @@ final class AppManager: ObservableObject {
             return
         }
 
-        lastActivatedAt[item.id] = Date()
+        if item.isRunning, item.isBackgroundOnly, let pid = item.pid {
+            openMenuBarApp(item, pid: pid)
+            return
+        }
+
+        markLaunching(item)
 
         if let pid = item.pid,
            let app = NSRunningApplication(processIdentifier: pid),
@@ -465,86 +492,74 @@ final class AppManager: ObservableObject {
             if app.isHidden {
                 app.unhide()
             }
-            // Using NSWorkspace.openApplication works reliably under macOS 14+ cooperative
-            // activation from non-activating panels and also sends reopen (re-showing closed windows).
+            // NSWorkspace.openApplication works under macOS 14+ cooperative activation from a
+            // non-activating panel, and sends the reopen event that brings back closed windows.
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
             NSWorkspace.shared.openApplication(at: item.appURL, configuration: config) { [weak self] _, error in
-                if error != nil {
-                    DispatchQueue.main.async {
+                DispatchQueue.main.async {
+                    if error != nil {
                         app.activate(options: [.activateAllWindows])
                     }
-                }
-                DispatchQueue.main.async {
                     self?.refresh()
                 }
             }
         } else {
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
-            NSWorkspace.shared.openApplication(at: item.appURL, configuration: config) { [weak self] _, _ in
+            NSWorkspace.shared.openApplication(at: item.appURL, configuration: config) { [weak self] _, error in
                 DispatchQueue.main.async {
+                    if error != nil {
+                        self?.clearLaunching(item.id)
+                    }
                     self?.refresh()
                 }
             }
         }
     }
 
-    func togglePin(_ item: DockItem) {
-        if item.isPinned {
-            pinnedRecords.removeAll { record in
-                matchesRecord(record, item: item)
+    /// Opens a menu-bar app's status menu; falls back to a reopen event if that is not possible.
+    func openMenuBarApp(_ item: DockItem, pid: pid_t) {
+        guard accessibility.refreshTrust() else {
+            accessibility.requestTrustIfNeeded()
+            reopen(item)
+            return
+        }
+        accessibility.pressMenuBarExtra(of: pid) { [weak self] opened in
+            if !opened {
+                self?.reopen(item)
             }
-        } else {
-            let record = PinnedAppRecord(
-                bundleID: item.bundleID,
-                path: item.appURL.standardizedFileURL.path
-            )
-            pinnedRecords.append(record)
         }
-        savePinnedRecords()
-        refresh()
     }
 
-    func movePinnedItem(_ item: DockItem, offset: Int) {
-        guard let index = pinnedRecords.firstIndex(where: { matchesRecord($0, item: item) }) else { return }
-
-        let target = index + offset
-        guard target >= 0 && target < pinnedRecords.count else { return }
-        let element = pinnedRecords.remove(at: index)
-        pinnedRecords.insert(element, at: target)
-        savePinnedRecords()
-        refresh()
+    private func reopen(_ item: DockItem) {
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        NSWorkspace.shared.openApplication(at: item.appURL, configuration: config) { _, _ in }
     }
 
-    /// Reorders visible pinned items directly inside `pinnedRecords`, preserving any
-    /// temporarily offline/unmounted records and their original bundleID metadata intact.
-    func movePinned(fromOffsets source: IndexSet, toOffset destination: Int) {
-        let visibleRecordIndices: [Int] = pinnedItems.compactMap { item in
-            pinnedRecords.firstIndex { matchesRecord($0, item: item) }
+    /// Opens files dropped onto an app tile with that app.
+    func open(_ urls: [URL], with item: DockItem) {
+        guard !urls.isEmpty else { return }
+        markLaunching(item)
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        NSWorkspace.shared.open(urls, withApplicationAt: item.appURL, configuration: config) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.refresh() }
         }
-        guard visibleRecordIndices.count == pinnedItems.count else { return }
-
-        var reorderedVisible = visibleRecordIndices.map { pinnedRecords[$0] }
-        reorderedVisible.move(fromOffsets: source, toOffset: destination)
-
-        for (slot, originalRecordIndex) in visibleRecordIndices.enumerated() {
-            pinnedRecords[originalRecordIndex] = reorderedVisible[slot]
-        }
-        savePinnedRecords()
-        refresh()
-    }
-
-    private func matchesRecord(_ record: PinnedAppRecord, item: DockItem) -> Bool {
-        if let bid = item.bundleID, let rBid = record.bundleID {
-            return bid == rBid
-        }
-        return URL(fileURLWithPath: record.path).standardizedFileURL == item.appURL.standardizedFileURL
     }
 
     func hideApp(_ item: DockItem) {
         guard let pid = item.pid, let app = NSRunningApplication(processIdentifier: pid) else { return }
         app.hide()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            self?.refresh()
+        }
+    }
+
+    func unhideApp(_ item: DockItem) {
+        guard let pid = item.pid, let app = NSRunningApplication(processIdentifier: pid) else { return }
+        app.unhide()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
             self?.refresh()
         }
@@ -566,10 +581,106 @@ final class AppManager: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([item.appURL])
     }
 
+    // MARK: - Pinning
+
+    func togglePin(_ item: DockItem) {
+        if item.isPinned {
+            unpin(item)
+        } else {
+            pin(item, at: nil)
+        }
+    }
+
+    /// Pins an app; `index` is a position among the currently visible pinned items.
+    func pin(_ item: DockItem, at index: Int?) {
+        let record = PinnedAppRecord(bundleID: item.bundleID, path: item.appURL.standardizedFileURL.path)
+        insertPinnedRecord(record, atVisibleIndex: index)
+    }
+
+    /// Pins an app bundle dropped from Finder.
+    func pinApplication(at url: URL, index: Int?) {
+        let standardized = url.standardizedFileURL
+        let bundleID = Bundle(url: standardized)?.bundleIdentifier
+        let record = PinnedAppRecord(bundleID: bundleID, path: standardized.path)
+        insertPinnedRecord(record, atVisibleIndex: index)
+    }
+
+    func unpin(_ item: DockItem) {
+        pinnedRecords.removeAll { matchesRecord($0, item: item) }
+        savePinnedRecords()
+        refresh()
+    }
+
+    /// Moves a pinned item to a position among the visible pinned items, keeping any
+    /// temporarily unavailable (e.g. unmounted) records in place.
+    func movePinned(_ item: DockItem, toVisibleIndex index: Int) {
+        guard let from = pinnedItems.firstIndex(where: { $0.id == item.id }) else { return }
+        var ids = pinnedItems.map(\.id)
+        ids.remove(at: from)
+        ids.insert(item.id, at: min(max(index, 0), ids.count))
+        reorderVisiblePinned(to: ids)
+    }
+
+    /// Reorders visible pinned items (used by the Preferences list).
+    func movePinned(fromOffsets source: IndexSet, toOffset destination: Int) {
+        var ids = pinnedItems.map(\.id)
+        ids.move(fromOffsets: source, toOffset: destination)
+        reorderVisiblePinned(to: ids)
+    }
+
+    private func reorderVisiblePinned(to orderedIDs: [String]) {
+        let visibleRecordIndices: [Int] = pinnedItems.compactMap { item in
+            pinnedRecords.firstIndex { matchesRecord($0, item: item) }
+        }
+        guard visibleRecordIndices.count == pinnedItems.count else { return }
+
+        let recordByID: [String: PinnedAppRecord] = Dictionary(
+            uniqueKeysWithValues: zip(pinnedItems.map(\.id), visibleRecordIndices.map { pinnedRecords[$0] })
+        )
+        let reordered = orderedIDs.compactMap { recordByID[$0] }
+        guard reordered.count == visibleRecordIndices.count else { return }
+
+        for (slot, recordIndex) in visibleRecordIndices.enumerated() {
+            pinnedRecords[recordIndex] = reordered[slot]
+        }
+        savePinnedRecords()
+        refresh()
+    }
+
+    private func insertPinnedRecord(_ record: PinnedAppRecord, atVisibleIndex index: Int?) {
+        let exists = pinnedRecords.contains { existing in
+            if let bid = record.bundleID, let rBid = existing.bundleID { return bid == rBid }
+            return existing.path == record.path
+        }
+        guard !exists else { return }
+
+        if let index, index < pinnedItems.count,
+           let anchor = pinnedRecords.firstIndex(where: { matchesRecord($0, item: pinnedItems[max(index, 0)]) }) {
+            pinnedRecords.insert(record, at: anchor)
+        } else {
+            pinnedRecords.append(record)
+        }
+        missingBundleLookupCache.removeAll()
+        savePinnedRecords()
+        refresh()
+    }
+
+    private func matchesRecord(_ record: PinnedAppRecord, item: DockItem) -> Bool {
+        if let bid = item.bundleID, let rBid = record.bundleID {
+            return bid == rBid
+        }
+        return URL(fileURLWithPath: record.path).standardizedFileURL == item.appURL.standardizedFileURL
+    }
+
+    func hideFromTray(_ item: DockItem) {
+        guard !settings.hiddenTrayIDs.contains(item.id) else { return }
+        settings.hiddenTrayIDs.append(item.id)
+    }
+
     func promptAndPinApp() {
         NSApp.activate()
         let panel = NSOpenPanel()
-        panel.title = "选择要固定并监控的应用（支持常规与菜单栏应用）"
+        panel.title = "选择要固定到 Dock 的应用"
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         panel.allowedContentTypes = [.applicationBundle]
         panel.allowsMultipleSelection = true
@@ -577,22 +688,9 @@ final class AppManager: ObservableObject {
         panel.canChooseFiles = true
 
         if panel.runModal() == .OK {
-            missingBundleLookupCache.removeAll()
             for url in panel.urls {
-                let standardized = url.standardizedFileURL
-                let bid = Bundle(url: standardized)?.bundleIdentifier
-                let exists = pinnedRecords.contains { record in
-                    if let bid, let rBid = record.bundleID {
-                        return bid == rBid
-                    }
-                    return record.path == standardized.path
-                }
-                if !exists {
-                    pinnedRecords.append(PinnedAppRecord(bundleID: bid, path: standardized.path))
-                }
+                pinApplication(at: url, index: nil)
             }
-            savePinnedRecords()
-            refresh()
         }
     }
 }

@@ -3,35 +3,35 @@ import ServiceManagement
 import SwiftUI
 
 enum PreferencesTab: String, CaseIterable, Identifiable {
-    case general = "外观与手感"
-    case apps = "应用监控"
-    case systemDock = "系统 Dock"
+    case appearance = "外观"
+    case behavior = "显示与隐藏"
+    case content = "Dock 内容"
+    case system = "系统与权限"
     case about = "关于"
 
     var id: String { rawValue }
 
     var icon: String {
         switch self {
-        case .general: return "sparkles"
-        case .apps: return "square.stack.3d.up.fill"
-        case .systemDock: return "dock.rectangle"
+        case .appearance: return "sparkles"
+        case .behavior: return "rectangle.bottomhalf.inset.filled"
+        case .content: return "square.grid.2x2"
+        case .system: return "lock.shield"
         case .about: return "info.circle"
         }
     }
 }
 
-/// Modern macOS 26 / 27 Native Liquid Glass Preferences UI:
-/// - Full-size content window with seamless transparent titlebar (ZERO clunky grey bar or 2014 sidebar slab)
-/// - Centered floating Liquid Glass segmented pill navigation (`glassEffect` + matchedGeometryEffect)
-/// - Native macOS 26/27 `.formStyle(.grouped)` controls with airy spacing and native glass surfaces
+/// Preferences window: a floating glass tab pill over native grouped forms.
 struct PreferencesView: View {
     @ObservedObject var settings = OrbDockSettings.shared
     @ObservedObject var appManager = AppManager.shared
     @ObservedObject var systemDock = SystemDockManager.shared
     @ObservedObject var updater = UpdateManager.shared
     @ObservedObject var hotKeyManager = HotKeyManager.shared
+    @ObservedObject var accessibility = AccessibilityService.shared
+    @ObservedObject var navigation: PreferencesNavigation
 
-    @State private var selectedTab: PreferencesTab = .general
     @State private var launchAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
     @State private var loginRequiresApproval: Bool = (SMAppService.mainApp.status == .requiresApproval)
     @State private var loginStatusNote: String? = nil
@@ -40,28 +40,23 @@ struct PreferencesView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Seamless macOS 26/27 Liquid Glass Floating Header Bar (Traffic lights sit cleanly on the left)
             topGlassTabBar
                 .padding(.top, 14)
                 .padding(.bottom, 10)
                 .padding(.horizontal, 20)
 
-            // Main Native Content Area
             Group {
-                switch selectedTab {
-                case .general:
-                    generalForm
-                case .apps:
-                    appsForm
-                case .systemDock:
-                    systemDockForm
-                case .about:
-                    aboutView
+                switch navigation.selectedTab {
+                case .appearance: appearanceForm
+                case .behavior: behaviorForm
+                case .content: contentForm
+                case .system: systemForm
+                case .about: aboutView
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 560, height: 570)
+        .frame(width: 600, height: 600)
         .background(
             VisualEffectWindowBackdrop()
                 .ignoresSafeArea()
@@ -69,6 +64,7 @@ struct PreferencesView: View {
         .onAppear {
             appManager.refresh()
             systemDock.syncStateFromSystem()
+            accessibility.refreshTrust()
             syncLoginItemStatus()
         }
         .alert("重新同步系统 Dock 应用？", isPresented: $showResetPinsConfirmation) {
@@ -81,29 +77,29 @@ struct PreferencesView: View {
         }
     }
 
-    // MARK: - macOS 26/27 Floating Liquid Glass Pill Navigation
+    // MARK: - Floating Glass Tab Pill
 
     private var topGlassTabBar: some View {
         HStack {
-            Spacer(minLength: 62) // Clear breathing room for macOS traffic light buttons
+            Spacer(minLength: 62) // Room for the traffic-light buttons
 
             OrbGlassGroup {
                 HStack(spacing: 2) {
                     ForEach(PreferencesTab.allCases) { tab in
-                        let isSelected = (selectedTab == tab)
+                        let isSelected = (navigation.selectedTab == tab)
                         Button {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                                selectedTab = tab
+                                navigation.selectedTab = tab
                             }
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: tab.icon)
-                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .font(.system(size: 11, weight: .semibold))
                                 Text(tab.rawValue)
                                     .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
                             }
                             .foregroundColor(isSelected ? .primary : .secondary)
-                            .padding(.horizontal, 12)
+                            .padding(.horizontal, 10)
                             .padding(.vertical, 6.5)
                             .background {
                                 if isSelected {
@@ -121,20 +117,34 @@ struct PreferencesView: View {
                 .orbGlass(theme: .systemGlass, in: Capsule(style: .continuous), interactive: false, fallbackCornerRadius: 18)
             }
 
-            Spacer(minLength: 62)
+            Spacer(minLength: 20)
         }
     }
 
-    // MARK: - Tab 1: General & Trackpad Feel (100% Native macOS 26/27 Grouped Form)
+    // MARK: - Appearance
 
-    private var generalForm: some View {
+    private var appearanceForm: some View {
         Form {
             Section {
-                Picker("展开形态", selection: $settings.layoutMode) {
-                    Text("智能自适应（贴边胶囊 · 悬浮镂空环）").tag(LayoutMode.autoAdaptive)
-                    Text("始终镂空环形盘").tag(LayoutMode.radial)
-                    Text("始终紧凑胶囊条").tag(LayoutMode.compactPill)
+                Picker("位置", selection: $settings.dockEdge) {
+                    ForEach(DockEdge.allCases) { edge in
+                        Text(edge.displayName).tag(edge)
+                    }
                 }
+                .pickerStyle(.segmented)
+
+                LabeledContent("图标大小") {
+                    HStack(spacing: 10) {
+                        Slider(value: $settings.iconSize, in: OrbDockSettings.iconSizeRange, step: 2)
+                            .frame(width: 180)
+                        Text("\(Int(settings.iconSize)) pt")
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .frame(width: 44, alignment: .trailing)
+                    }
+                }
+
+                Toggle("悬停时放大图标", isOn: $settings.magnifyOnHover)
 
                 Picker("液态玻璃风格", selection: $settings.appearanceTheme) {
                     ForEach(AppearanceTheme.allCases) { theme in
@@ -142,55 +152,13 @@ struct PreferencesView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-
-                Picker("平时停靠方式", selection: $settings.restingMode) {
-                    Text("自动（靠边胶囊 / 离边圆点）").tag(RestingMode.autoMagnetic)
-                    Text("始终悬浮圆点").tag(RestingMode.floatingOrbOnly)
-                    Text("平时隐藏（仅快捷键呼出）").tag(RestingMode.hotkeyOnly)
-                }
-
-                LabeledContent("收起态不透明度") {
-                    HStack(spacing: 10) {
-                        Slider(value: $settings.idleOpacity, in: 0.35...1.0, step: 0.05)
-                            .frame(width: 150)
-                        Text("\(Int(settings.idleOpacity * 100))%")
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundColor(.secondary)
-                            .frame(width: 38, alignment: .trailing)
-                    }
-                }
             } header: {
-                Text("外观与停靠")
+                Text("位置与外观")
+            } footer: {
+                Text("应用太多放不下时，图标会像原生 Dock 一样自动缩小。")
             }
 
             Section {
-                Picker("唤出触发方式", selection: $settings.triggerMode) {
-                    ForEach(TriggerMode.allCases) { mode in
-                        Text(mode.displayName).tag(mode)
-                    }
-                }
-
-                if settings.triggerMode == .hoverAndClick {
-                    Picker("悬停防误触延迟", selection: $settings.hoverDelayMs) {
-                        Text("0ms · 极速无延迟").tag(0)
-                        Text("90ms · 轻防误触（推荐）").tag(90)
-                        Text("160ms · 中等防误触").tag(160)
-                        Text("260ms · 强防误触").tag(260)
-                    }
-                }
-
-                Picker("随光标呼出快捷键", selection: $settings.hotkeyOption) {
-                    ForEach(HotkeyOption.allCases) { option in
-                        Text(option.displayName).tag(option)
-                    }
-                }
-
-                if let hotkeyError = hotKeyManager.registrationError {
-                    Label(hotkeyError, systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.orange)
-                }
-
                 Picker("触控板触感反馈", selection: $settings.hapticIntensity) {
                     ForEach(HapticIntensity.allCases) { level in
                         Text(level.displayName).tag(level)
@@ -203,19 +171,64 @@ struct PreferencesView: View {
                     }
                 }
             } header: {
-                Text("触控板手感与快捷键")
+                Text("手感")
             } footer: {
                 Text(settings.hapticIntensity.descriptionText)
             }
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+    }
+
+    // MARK: - Show & Hide
+
+    private var behaviorForm: some View {
+        Form {
+            Section {
+                Picker("显示方式", selection: $settings.visibilityPolicy) {
+                    ForEach(VisibilityPolicy.allCases) { policy in
+                        Text(policy.displayName).tag(policy)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                if settings.visibilityPolicy != .alwaysShow {
+                    Picker("唤出方式", selection: $settings.revealSensitivity) {
+                        ForEach(RevealSensitivity.allCases) { sensitivity in
+                            Text(sensitivity.displayName).tag(sensitivity)
+                        }
+                    }
+
+                    Picker("离开后保留", selection: $settings.lingerDuration) {
+                        ForEach(LingerDuration.allCases) { duration in
+                            Text(duration.displayName).tag(duration)
+                        }
+                    }
+
+                    Toggle("隐藏时在屏幕边缘显示提示条", isOn: $settings.showEdgeHint)
+
+                    Toggle("在其他应用中打字时立即收起", isOn: $settings.hideOnTyping)
+                    if settings.hideOnTyping && !accessibility.isTrusted {
+                        permissionHint("需要辅助功能权限才能感知打字。")
+                    }
+                }
+            } header: {
+                Text("显示与隐藏")
+            } footer: {
+                Text(settings.visibilityPolicy.detail)
+            }
 
             Section {
-                Toggle("淡化未启动的固定应用", isOn: $settings.dimUnlaunchedApps)
+                Picker("显示 / 收起 Dock", selection: $settings.hotkeyOption) {
+                    ForEach(HotkeyOption.allCases) { option in
+                        Text(option.displayName).tag(option)
+                    }
+                }
 
-                Picker("临时运行区显示上限", selection: $settings.maxVisibleTransient) {
-                    Text("最多 3 个（极简）").tag(3)
-                    Text("最多 5 个（推荐）").tag(5)
-                    Text("最多 8 个").tag(8)
-                    Text("不限制").tag(50)
+                if let hotkeyError = hotKeyManager.registrationError {
+                    Label(hotkeyError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.orange)
                 }
 
                 Toggle("登录时自动启动 OrbDock", isOn: Binding(
@@ -237,12 +250,10 @@ struct PreferencesView: View {
                     }
                 }
             } header: {
-                Text("行为与启动")
+                Text("快捷键与启动")
             } footer: {
                 if let note = loginStatusNote {
                     Text(note)
-                } else {
-                    Text("未启动应用会自动轻微降饱和，让正在运行和后台活跃的应用一眼跳出来。")
                 }
             }
         }
@@ -250,10 +261,21 @@ struct PreferencesView: View {
         .scrollContentBackground(.hidden)
     }
 
-    // MARK: - Tab 2: Apps & Background Monitor
+    // MARK: - Dock Content
 
-    private var appsForm: some View {
+    private var contentForm: some View {
         Form {
+            Section {
+                Toggle("显示正在运行但未固定的应用", isOn: $settings.showRunningApps)
+                Toggle("显示菜单栏与后台应用托盘", isOn: $settings.showTray)
+                Toggle("显示“下载”堆栈", isOn: $settings.showDownloads)
+                Toggle("显示废纸篓", isOn: $settings.showTrash)
+            } header: {
+                Text("Dock 中显示")
+            } footer: {
+                Text("托盘里是正在运行的菜单栏和后台应用；点击图标会直接弹出它的菜单栏菜单，即使图标被刘海挡住也能用。")
+            }
+
             Section {
                 ForEach(appManager.pinnedItems) { item in
                     HStack(spacing: 10) {
@@ -264,34 +286,21 @@ struct PreferencesView: View {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(item.name)
                                 .font(.system(size: 13, weight: .medium))
-                            HStack(spacing: 5) {
-                                Circle()
-                                    .fill(itemStatusColor(item))
-                                    .frame(width: 5.5, height: 5.5)
-                                Text(itemStatusSubtitle(item))
-                                    .font(.system(size: 11))
-                                    .foregroundColor(.secondary)
-                            }
+                            Text(itemStatusSubtitle(item))
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
                         }
 
                         Spacer()
 
-                        if item.isRunning {
-                            Button("退出") {
-                                appManager.quitApp(item, force: false)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-
                         Button(role: .destructive) {
-                            appManager.togglePin(item)
+                            appManager.unpin(item)
                         } label: {
-                            Image(systemName: "pin.slash")
+                            Image(systemName: "minus.circle")
                         }
                         .buttonStyle(.borderless)
                         .foregroundColor(.secondary)
-                        .help("取消固定（退出后不显示）")
+                        .help("从 Dock 中移除")
                     }
                     .padding(.vertical, 1)
                 }
@@ -300,7 +309,7 @@ struct PreferencesView: View {
                 }
             } header: {
                 HStack {
-                    Text("已固定应用（\(appManager.pinnedItems.count)）· 拖动可排序")
+                    Text("已固定应用（\(appManager.pinnedItems.count)）· 拖动排序")
                     Spacer()
                     Button {
                         appManager.promptAndPinApp()
@@ -310,87 +319,56 @@ struct PreferencesView: View {
                     }
                     .buttonStyle(.link)
                 }
-            }
-
-            Section {
-                if appManager.userBackgroundItems.isEmpty {
-                    Text("当前没有未固定的用户级后台或菜单栏应用正在运行。")
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
-                } else {
-                    ForEach(appManager.userBackgroundItems) { item in
-                        HStack(spacing: 10) {
-                            Image(nsImage: item.icon)
-                                .resizable()
-                                .frame(width: 22, height: 22)
-
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(item.name)
-                                    .font(.system(size: 13, weight: .medium))
-                                HStack(spacing: 4) {
-                                    Circle().fill(OrbAccents.liveEmerald).frame(width: 5.5, height: 5.5)
-                                    Text("后台 / 菜单栏运行中")
-                                        .font(.system(size: 11))
-                                        .foregroundColor(OrbAccents.liveEmerald)
-                                }
-                            }
-
-                            Spacer()
-
-                            Button("固定监控") {
-                                appManager.togglePin(item)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-
-                            Button("退出") {
-                                appManager.quitApp(item, force: false)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                        .padding(.vertical, 1)
-                    }
-                }
-            } header: {
-                Text("检测到的后台 / 菜单栏运行中（\(appManager.userBackgroundItems.count)）")
             } footer: {
                 HStack {
+                    Text("也可以直接在 Dock 上拖动图标排序，拖出 Dock 即可移除。")
+                    Spacer()
                     Button("重新同步系统 Dock 应用") {
                         showResetPinsConfirmation = true
-                    }
-                    .buttonStyle(.link)
-                    .font(.system(size: 11.5))
-
-                    Spacer()
-
-                    Button("刷新状态") {
-                        appManager.refresh()
                     }
                     .buttonStyle(.link)
                     .font(.system(size: 11.5))
                 }
                 .padding(.top, 4)
             }
+
+            if !settings.hiddenTrayIDs.isEmpty {
+                Section {
+                    ForEach(settings.hiddenTrayIDs, id: \.self) { id in
+                        HStack {
+                            Text(displayName(forAppID: id))
+                                .font(.system(size: 13))
+                            Spacer()
+                            Button("恢复显示") {
+                                settings.hiddenTrayIDs.removeAll { $0 == id }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                } header: {
+                    Text("不在托盘中显示的应用")
+                }
+            }
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
     }
 
-    // MARK: - Tab 3: System Dock Replacement
+    // MARK: - System & Permissions
 
-    private var systemDockForm: some View {
+    private var systemForm: some View {
         Form {
             Section {
                 HStack(spacing: 14) {
                     Image(systemName: systemDock.isSystemDockHidden ? "eye.slash.circle.fill" : "dock.rectangle")
                         .font(.system(size: 28))
-                        .foregroundStyle(systemDock.isSystemDockHidden ? OrbAccents.activeCyan : .secondary)
+                        .foregroundStyle(systemDock.isSystemDockHidden ? Color.accentColor : .secondary)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(systemDock.isSystemDockHidden ? "原生 macOS Dock 已彻底隐藏" : "彻底隐藏原生 macOS Dock")
+                        Text(systemDock.isSystemDockHidden ? "原生 macOS Dock 已隐藏" : "隐藏原生 macOS Dock")
                             .font(.system(size: 13.5, weight: .semibold))
-                        Text("开启后光标滑到屏幕底部不会弹出原生 Dock，随时可一键无损还原。")
+                        Text("让 OrbDock 完全接替 Dock：推压屏幕边缘时不会再弹出原生 Dock，随时可一键还原。")
                             .font(.system(size: 11.5))
                             .foregroundColor(.secondary)
                     }
@@ -418,24 +396,52 @@ struct PreferencesView: View {
                         .foregroundColor(.orange)
                 }
             } header: {
-                Text("原生 Dock 接管")
+                Text("接替原生 Dock")
             } footer: {
-                Text("开启前会自动备份系统原有的 Dock 自动隐藏与延迟设置；关闭或退出时精准还原，无任何残留。")
+                Text("开启前会自动备份系统原有的 Dock 自动隐藏与延迟设置；关闭或退出时精准还原。")
             }
 
-            if systemDock.isSystemDockHidden {
-                Section {
-                    Button("立即恢复原生 macOS Dock") {
-                        systemDock.setSystemDockHidden(false)
+            Section {
+                HStack(spacing: 12) {
+                    Image(systemName: accessibility.isTrusted ? "checkmark.shield.fill" : "hand.raised.fill")
+                        .font(.system(size: 22))
+                        .foregroundStyle(accessibility.isTrusted ? Color.green : Color.orange)
+                        .frame(width: 30)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("辅助功能")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("用于在右键菜单中列出并切换窗口、恢复最小化的窗口、点击托盘图标弹出菜单栏菜单，以及打字时收起 Dock。")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.secondary)
+                    }
+
+                    Spacer()
+
+                    if accessibility.isTrusted {
+                        Text("已授权")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.secondary)
+                    } else {
+                        Button("授权…") {
+                            accessibility.requestTrust()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
                     }
                 }
+                .padding(.vertical, 4)
+            } header: {
+                Text("权限")
+            } footer: {
+                Text("第一次显示“下载”堆栈时，macOS 会询问是否允许 OrbDock 访问“下载”文件夹。")
             }
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
     }
 
-    // MARK: - Tab 4: About (Clean Apple Tahoe Minimal Style)
+    // MARK: - About
 
     private var aboutView: some View {
         VStack(spacing: 18) {
@@ -451,7 +457,7 @@ struct PreferencesView: View {
             VStack(spacing: 4) {
                 Text("OrbDock")
                     .font(.system(size: 22, weight: .bold))
-                Text("版本 \(updater.currentVersion) · 液态玻璃自适应悬浮启动器")
+                Text("版本 \(updater.currentVersion) · 液态玻璃 Dock，原生 Dock 的升级替代")
                     .font(.system(size: 12))
                     .foregroundColor(.secondary)
             }
@@ -487,24 +493,15 @@ struct PreferencesView: View {
                     }
                 }
 
-                Section("快捷操作") {
-                    LabeledContent("呼出镂空星环") {
-                        shortcutCap(settings.hotkeyOption.displayName)
-                    }
-                    LabeledContent("调整停靠边缘") {
-                        Text("拖动胶囊顶部抓手或星环中心")
-                            .font(.system(size: 12))
-                            .foregroundColor(.secondary)
-                    }
-                    LabeledContent("在访达中显示") {
-                        shortcutCap("⌘ + 点击")
-                    }
-                    LabeledContent("隐藏运行中应用") {
-                        shortcutCap("⌥ + 点击")
-                    }
-                    LabeledContent("固定、排序或退出") {
-                        shortcutCap("双指轻点 / 右键")
-                    }
+                Section("操作速查") {
+                    LabeledContent("唤出 Dock") { shortcutCap("推压屏幕边缘") }
+                    LabeledContent("显示 / 收起 Dock") { shortcutCap(settings.hotkeyOption.displayName) }
+                    LabeledContent("调整顺序 / 移除") { shortcutCap("拖动图标 / 拖出 Dock") }
+                    LabeledContent("用某个应用打开文件") { shortcutCap("把文件拖到图标上") }
+                    LabeledContent("在访达中显示") { shortcutCap("⌘ + 点击") }
+                    LabeledContent("隐藏应用") { shortcutCap("⌥ + 点击") }
+                    LabeledContent("窗口列表与选项") { shortcutCap("右键 / 双指轻点") }
+                    LabeledContent("强制退出") { shortcutCap("右键菜单中按住 ⌥") }
                 }
             }
             .formStyle(.grouped)
@@ -565,9 +562,23 @@ struct PreferencesView: View {
         }
     }
 
+    // MARK: - Helpers
+
+    private func permissionHint(_ text: String) -> some View {
+        HStack {
+            Label(text, systemImage: "exclamationmark.circle.fill")
+                .font(.system(size: 11.5))
+                .foregroundColor(.orange)
+            Spacer()
+            Button("授权…") { accessibility.requestTrust() }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+        }
+    }
+
     private func shortcutCap(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+            .font(.system(size: 11.5, weight: .medium))
             .foregroundColor(.primary)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
@@ -585,10 +596,11 @@ struct PreferencesView: View {
         return "未启动"
     }
 
-    private func itemStatusColor(_ item: DockItem) -> Color {
-        if item.isActive { return OrbAccents.activeCyan }
-        if item.isRunning { return item.isBackgroundOnly ? OrbAccents.liveEmerald : .primary.opacity(0.75) }
-        return .secondary.opacity(0.4)
+    private func displayName(forAppID id: String) -> String {
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+            return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+        }
+        return URL(fileURLWithPath: id).deletingPathExtension().lastPathComponent
     }
 
     private func syncLoginItemStatus() {
@@ -617,7 +629,12 @@ struct PreferencesView: View {
     }
 }
 
-/// Clean native behind-window translucent backdrop for modern macOS 26/27 Settings window.
+/// Lets the app open Preferences on a specific tab (e.g. permissions on first launch).
+final class PreferencesNavigation: ObservableObject {
+    @Published var selectedTab: PreferencesTab = .appearance
+}
+
+/// Clean native behind-window translucent backdrop for the Preferences window.
 struct VisualEffectWindowBackdrop: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()

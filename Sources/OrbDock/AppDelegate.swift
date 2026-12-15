@@ -5,18 +5,21 @@ import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
-    private var panelController: OrbPanelController!
+    private var dockController: DockController!
     private var preferencesWindow: NSWindow?
+    private let preferencesNavigation = PreferencesNavigation()
     private var cancellables = Set<AnyCancellable>()
+    private var trustPollTimer: Timer?
     private let settings = OrbDockSettings.shared
     private let appManager = AppManager.shared
     private let systemDock = SystemDockManager.shared
+    private let accessibility = AccessibilityService.shared
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
-        panelController = OrbPanelController(settings: settings, appManager: appManager)
-        panelController.onOpenPreferences = { [weak self] in
+        dockController = DockController()
+        dockController.onOpenPreferences = { [weak self] in
             self?.openPreferencesWindow()
         }
 
@@ -24,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupHotKey()
         systemDock.reconcileOnLaunch()
         UpdateManager.shared.checkOnLaunchIfNeeded()
+        watchAccessibilityTrust()
 
         settings.$hotkeyOption
             .dropFirst()
@@ -32,6 +36,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.setupHotKey()
             }
             .store(in: &cancellables)
+
+        if !settings.hasCompletedOnboarding {
+            settings.hasCompletedOnboarding = true
+            openPreferencesWindow(tab: .system)
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -43,15 +52,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func setupHotKey() {
         HotKeyManager.shared.register(option: settings.hotkeyOption) { [weak self] in
-            self?.panelController.summonAtCursor()
+            self?.dockController.toggleSummon()
         }
     }
+
+    /// Accessibility trust is granted in System Settings while OrbDock keeps running; poll
+    /// lightly until it is granted so features light up without a relaunch.
+    private func watchAccessibilityTrust() {
+        guard !accessibility.refreshTrust() else { return }
+        let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] timer in
+            guard let self else {
+                timer.invalidate()
+                return
+            }
+            if self.accessibility.refreshTrust() {
+                timer.invalidate()
+                self.trustPollTimer = nil
+            }
+        }
+        timer.tolerance = 0.5
+        RunLoop.main.add(timer, forMode: .common)
+        trustPollTimer = timer
+    }
+
+    // MARK: - Menu Bar
 
     private func setupMenuBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
             button.image = makeCustomMenuBarIcon()
-            button.toolTip = "OrbDock — 悬浮自适应启动器"
+            button.toolTip = "OrbDock"
         }
 
         let menu = NSMenu()
@@ -72,7 +102,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let orbAngle: CGFloat = .pi * 0.25
             let gapHalfAngle: CGFloat = 0.72
 
-            // Open orbital ring with rounded ends cradling the orb opening at 1:30
             ctx.setStrokeColor(NSColor.black.cgColor)
             ctx.setLineWidth(2.15)
             ctx.setLineCap(.round)
@@ -85,32 +114,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             )
             ctx.strokePath()
 
-            // Floating orb nestled cleanly in the upper-right opening
             ctx.setFillColor(NSColor.black.cgColor)
             let orbX = center.x + cos(orbAngle) * ringRadius
             let orbY = center.y + sin(orbAngle) * ringRadius
             let orbR: CGFloat = 2.15
-            ctx.fillEllipse(in: CGRect(
-                x: orbX - orbR,
-                y: orbY - orbR,
-                width: orbR * 2,
-                height: orbR * 2
-            ))
-
+            ctx.fillEllipse(in: CGRect(x: orbX - orbR, y: orbY - orbR, width: orbR * 2, height: orbR * 2))
             return true
         }
         image.isTemplate = true
         return image
     }
 
-    func openPreferencesWindow() {
+    func openPreferencesWindow(tab: PreferencesTab? = nil) {
+        if let tab {
+            preferencesNavigation.selectedTab = tab
+        }
         if let window = preferencesWindow {
-            NSApp.activate()
-            window.makeKeyAndOrderFront(nil)
+            bringToFront(window)
             return
         }
 
-        let hosting = NSHostingController(rootView: PreferencesView())
+        let hosting = NSHostingController(rootView: PreferencesView(navigation: preferencesNavigation))
         let window = NSWindow(contentViewController: hosting)
         window.title = "OrbDock"
         window.styleMask = [.titled, .closable, .fullSizeContentView]
@@ -121,116 +145,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         window.center()
 
         preferencesWindow = window
+        bringToFront(window)
+    }
+
+    /// macOS 14+ may decline activation for an accessory app that was launched in the
+    /// background, so also order the window front explicitly.
+    private func bringToFront(_ window: NSWindow) {
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        appManager.refresh()
         systemDock.syncStateFromSystem()
+        accessibility.refreshTrust()
         menu.removeAllItems()
 
         let header = NSMenuItem(title: "OrbDock \(UpdateManager.shared.currentVersion)", action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
 
-        menu.addItem(ClosureMenuItem(title: "在光标处呼出环形盘 (\(settings.hotkeyOption.displayName))") { [weak self] in
-            self?.panelController.summonAtCursor()
+        menu.addItem(ClosureMenuItem(title: "显示 / 收起 Dock（\(settings.hotkeyOption.displayName)）") { [weak self] in
+            self?.dockController.toggleSummon()
         })
-
         menu.addItem(.separator())
 
-        // Live Background / Menu-Bar Apps Inspector
-        let bgApps = appManager.userBackgroundItems
-        let pinnedBgRunning = appManager.pinnedItems.filter { $0.isRunning && $0.isBackgroundOnly }
-        let totalBg = bgApps.count + pinnedBgRunning.count
-        let bgMenuItem = NSMenuItem(title: "后台 / 菜单栏运行中 (\(totalBg))", action: nil, keyEquivalent: "")
-        let bgSubmenu = NSMenu()
-
-        if totalBg == 0 {
-            let empty = NSMenuItem(title: "未检测到用户后台应用", action: nil, keyEquivalent: "")
-            empty.isEnabled = false
-            bgSubmenu.addItem(empty)
-        } else {
-            for item in pinnedBgRunning + bgApps {
-                let title = item.isPinned ? "\(item.name) · 已固定监控" : item.name
-                let entry = ClosureMenuItem(title: title) { [weak self] in
-                    self?.appManager.activateOrLaunch(item)
-                }
-                let iconCopy = item.icon.copy() as? NSImage ?? item.icon
-                iconCopy.size = NSSize(width: 16, height: 16)
-                entry.image = iconCopy
-
-                let itemActions = NSMenu()
-                itemActions.addItem(ClosureMenuItem(title: "打开 / 唤起窗口") { [weak self] in
-                    self?.appManager.activateOrLaunch(item)
-                })
-                itemActions.addItem(ClosureMenuItem(title: item.isPinned ? "取消固定" : "固定到 OrbDock 持续监控") { [weak self] in
-                    self?.appManager.togglePin(item)
-                })
-                itemActions.addItem(.separator())
-                itemActions.addItem(ClosureMenuItem(title: "退出 \(item.name)") { [weak self] in
-                    self?.appManager.quitApp(item, force: false)
-                })
-                itemActions.addItem(ClosureMenuItem(title: "强制退出") { [weak self] in
-                    self?.appManager.quitApp(item, force: true)
-                })
-                entry.submenu = itemActions
-                bgSubmenu.addItem(entry)
+        let position = NSMenuItem(title: "位置：\(settings.dockEdge.displayName)", action: nil, keyEquivalent: "")
+        let positionMenu = NSMenu()
+        for edge in DockEdge.allCases {
+            let entry = ClosureMenuItem(title: edge.displayName) { [weak self] in
+                self?.settings.dockEdge = edge
             }
+            entry.state = settings.dockEdge == edge ? .on : .off
+            positionMenu.addItem(entry)
         }
-        bgMenuItem.submenu = bgSubmenu
-        menu.addItem(bgMenuItem)
+        position.submenu = positionMenu
+        menu.addItem(position)
 
-        menu.addItem(.separator())
-
-        // Quick Layout Mode Submenu
-        let layoutMenuItem = NSMenuItem(title: "展开形态：\(settings.layoutMode.shortName)", action: nil, keyEquivalent: "")
-        let layoutSubmenu = NSMenu()
-        for mode in LayoutMode.allCases {
-            let item = ClosureMenuItem(title: mode.displayName) { [weak self] in
-                self?.settings.layoutMode = mode
+        let visibility = NSMenuItem(title: "显示方式：\(settings.visibilityPolicy.displayName)", action: nil, keyEquivalent: "")
+        let visibilityMenu = NSMenu()
+        for policy in VisibilityPolicy.allCases {
+            let entry = ClosureMenuItem(title: policy.displayName) { [weak self] in
+                self?.settings.visibilityPolicy = policy
             }
-            item.state = settings.layoutMode == mode ? .on : .off
-            layoutSubmenu.addItem(item)
+            entry.state = settings.visibilityPolicy == policy ? .on : .off
+            visibilityMenu.addItem(entry)
         }
-        layoutMenuItem.submenu = layoutSubmenu
-        menu.addItem(layoutMenuItem)
+        visibility.submenu = visibilityMenu
+        menu.addItem(visibility)
 
-        // Quick Appearance Theme Submenu
-        let themeMenuItem = NSMenuItem(title: "液态玻璃风格：\(settings.appearanceTheme.displayName)", action: nil, keyEquivalent: "")
-        let themeSubmenu = NSMenu()
-        for theme in AppearanceTheme.allCases {
-            let item = ClosureMenuItem(title: theme.displayName) { [weak self] in
-                self?.settings.appearanceTheme = theme
-            }
-            item.state = settings.appearanceTheme == theme ? .on : .off
-            themeSubmenu.addItem(item)
-        }
-        themeMenuItem.submenu = themeSubmenu
-        menu.addItem(themeMenuItem)
-
-        // Quick Haptic Intensity Submenu
-        let hapticMenuItem = NSMenuItem(title: "触感反馈：\(settings.hapticIntensity.displayName)", action: nil, keyEquivalent: "")
-        let hapticSubmenu = NSMenu()
-        for level in HapticIntensity.allCases {
-            let item = ClosureMenuItem(title: level.displayName) { [weak self] in
-                self?.settings.hapticIntensity = level
-                if level != .off {
-                    HapticsManager.shared.confirm()
-                }
-            }
-            item.state = settings.hapticIntensity == level ? .on : .off
-            hapticSubmenu.addItem(item)
-        }
-        hapticMenuItem.submenu = hapticSubmenu
-        menu.addItem(hapticMenuItem)
-
-        // Direct toggle for completely hiding native macOS Dock
-        let hideDockTitle = systemDock.isSystemDockHidden
-            ? "恢复原生 macOS Dock"
-            : "彻底隐藏原生 macOS Dock"
-        let hideDockItem = ClosureMenuItem(title: hideDockTitle) { [weak self] in
+        let hideDockItem = ClosureMenuItem(title: "隐藏原生 macOS Dock") { [weak self] in
             guard let self else { return }
             self.systemDock.setSystemDockHidden(!self.systemDock.isSystemDockHidden)
         }
@@ -239,7 +203,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        menu.addItem(ClosureMenuItem(title: "添加固定监控应用…") { [weak self] in
+        menu.addItem(ClosureMenuItem(title: "添加应用到 Dock…") { [weak self] in
             self?.appManager.promptAndPinApp()
         })
 

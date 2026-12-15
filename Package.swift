@@ -19,6 +19,11 @@ let package = Package(
                 .linkedFramework("Carbon"),
                 .linkedFramework("ServiceManagement")
             ]
+        ),
+        .testTarget(
+            name: "OrbDockTests",
+            dependencies: ["OrbDock"],
+            path: "Tests/OrbDockTests"
         )
     ]
 )

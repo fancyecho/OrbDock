@@ -1,0 +1,648 @@
+import AppKit
+import SwiftUI
+
+// MARK: - Root
+
+struct DockRootView: View {
+    @ObservedObject var controller: DockController
+    @ObservedObject var settings: OrbDockSettings
+    @ObservedObject var appManager: AppManager
+    @ObservedObject var files: FileStackManager
+
+    init(controller: DockController) {
+        self.controller = controller
+        self.settings = controller.settings
+        self.appManager = controller.appManager
+        self.files = controller.files
+    }
+
+    var body: some View {
+        let panel = controller.panelSize
+        let bar = controller.barFrame
+        let layout = controller.layout
+
+        ZStack(alignment: .topLeading) {
+            Color.clear
+
+            if showsEdgeHint {
+                EdgeHintView(edge: layout.edge, theme: settings.appearanceTheme)
+                    .position(edgeHintCenter(bar: bar, panel: panel, edge: layout.edge))
+                    .transition(.opacity)
+            }
+
+            OrbGlassGroup {
+                ZStack(alignment: .topLeading) {
+                    DockBarView(controller: controller, settings: settings, appManager: appManager, files: files)
+                        .frame(width: bar.width, height: bar.height)
+                        .position(x: bar.midX, y: bar.midY)
+
+                    if let label = tooltip {
+                        DockTooltip(text: label.text, theme: settings.appearanceTheme)
+                            .frame(width: label.frameSize.width, height: label.frameSize.height, alignment: label.alignment)
+                            .position(label.center)
+                            .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: label.growAnchor)))
+                    }
+                }
+                .frame(width: panel.width, height: panel.height, alignment: .topLeading)
+            }
+            .offset(controller.isShown ? .zero : hiddenOffset(bar: bar, edge: layout.edge))
+            .opacity(controller.isShown ? 1 : 0)
+            .allowsHitTesting(controller.isShown)
+
+            if let drag = controller.dragState {
+                FloatingDragIcon(
+                    image: dragImage(for: drag),
+                    size: layout.iconSize * 1.06,
+                    isRemoving: drag.isRemoving,
+                    theme: settings.appearanceTheme
+                )
+                .position(drag.panelPoint)
+                .allowsHitTesting(false)
+            }
+        }
+        .frame(width: panel.width, height: panel.height, alignment: .topLeading)
+        .animation(.spring(response: 0.3, dampingFraction: 0.86), value: layout)
+        .animation(.easeOut(duration: 0.2), value: showsEdgeHint)
+        .applyOrbColorScheme(settings.appearanceTheme)
+    }
+
+    // MARK: Edge Hint & Hidden Placement
+
+    private var showsEdgeHint: Bool {
+        settings.showEdgeHint && !controller.isShown && settings.visibilityPolicy != .alwaysShow
+    }
+
+    private func edgeHintCenter(bar: CGRect, panel: CGSize, edge: DockEdge) -> CGPoint {
+        switch edge {
+        case .bottom: return CGPoint(x: bar.midX, y: panel.height - 3.5)
+        case .left: return CGPoint(x: 3.5, y: bar.midY)
+        case .right: return CGPoint(x: panel.width - 3.5, y: bar.midY)
+        }
+    }
+
+    private func hiddenOffset(bar: CGRect, edge: DockEdge) -> CGSize {
+        let travel = (edge.isVertical ? bar.width : bar.height)
+            + DockLayoutMetrics.edgeGap + DockPanelMetrics.hiddenTravelExtra
+        switch edge {
+        case .bottom: return CGSize(width: 0, height: travel)
+        case .left: return CGSize(width: -travel, height: 0)
+        case .right: return CGSize(width: travel, height: 0)
+        }
+    }
+
+    // MARK: Tooltip
+
+    private struct TooltipPlacement {
+        let text: String
+        let center: CGPoint
+        let frameSize: CGSize
+        let alignment: Alignment
+        let growAnchor: UnitPoint
+    }
+
+    private var tooltip: TooltipPlacement? {
+        guard controller.dragState == nil,
+              let kind = controller.hoveredSlot,
+              !controller.isDownloadsOpen || kind != .downloads,
+              let slot = controller.layout.slot(for: kind),
+              let text = title(for: kind) else { return nil }
+
+        let bar = controller.barFrame
+        let layout = controller.layout
+        let lift = settings.magnifyOnHover ? layout.iconSize * 0.24 : 0
+        let gap: CGFloat = 10 + lift
+        let height: CGFloat = 28
+        let sideWidth: CGFloat = 220
+
+        switch layout.edge {
+        case .bottom:
+            let x = bar.minX + slot.iconCenter.x
+            let clampedX = min(max(x, 90), controller.panelSize.width - 90)
+            return TooltipPlacement(
+                text: text,
+                center: CGPoint(x: clampedX, y: bar.minY - gap - height / 2),
+                frameSize: CGSize(width: 180, height: height),
+                alignment: .center,
+                growAnchor: .bottom
+            )
+        case .left:
+            return TooltipPlacement(
+                text: text,
+                center: CGPoint(x: bar.maxX + gap + sideWidth / 2, y: bar.minY + slot.iconCenter.y),
+                frameSize: CGSize(width: sideWidth, height: height),
+                alignment: .leading,
+                growAnchor: .leading
+            )
+        case .right:
+            return TooltipPlacement(
+                text: text,
+                center: CGPoint(x: bar.minX - gap - sideWidth / 2, y: bar.minY + slot.iconCenter.y),
+                frameSize: CGSize(width: sideWidth, height: height),
+                alignment: .trailing,
+                growAnchor: .trailing
+            )
+        }
+    }
+
+    private func title(for kind: DockSlotKind) -> String? {
+        switch kind {
+        case .app(let id), .tray(let id):
+            return appManager.item(withID: id)?.name
+        case .downloads:
+            return "下载"
+        case .trash:
+            return "废纸篓"
+        }
+    }
+
+    private func dragImage(for drag: DockDragState) -> NSImage {
+        switch drag.source {
+        case .dockItem(let id, _):
+            return appManager.item(withID: id)?.icon ?? NSImage()
+        case .externalApplication(let url):
+            return NSWorkspace.shared.icon(forFile: url.path)
+        }
+    }
+}
+
+// MARK: - Bar
+
+struct DockBarView: View {
+    @ObservedObject var controller: DockController
+    @ObservedObject var settings: OrbDockSettings
+    @ObservedObject var appManager: AppManager
+    @ObservedObject var files: FileStackManager
+
+    var body: some View {
+        let layout = controller.layout
+        let shape = RoundedRectangle(cornerRadius: cornerRadius(for: layout), style: .continuous)
+
+        ZStack(alignment: .topLeading) {
+            ForEach(Array(layout.dividerOffsets.enumerated()), id: \.offset) { _, offset in
+                DockDivider(vertical: layout.isVertical, length: layout.iconSize * 0.62)
+                    .position(dividerCenter(offset: offset, layout: layout))
+            }
+
+            ForEach(layout.slots, id: \.kind) { slot in
+                tile(for: slot, layout: layout)
+                    .frame(width: slot.iconSize, height: slot.iconSize)
+                    .position(slot.iconCenter)
+            }
+        }
+        .frame(width: layout.size.width, height: layout.size.height, alignment: .topLeading)
+        .orbGlass(theme: settings.appearanceTheme, in: shape, fallbackCornerRadius: cornerRadius(for: layout))
+        .overlay(DockInteractionOverlay(controller: controller).padding(liftInsets(for: layout)))
+    }
+
+    /// The interaction layer reaches over the space magnified icons grow into.
+    private func liftInsets(for layout: DockLayout) -> EdgeInsets {
+        let lift = -controller.interiorLift
+        switch layout.edge {
+        case .bottom: return EdgeInsets(top: lift, leading: 0, bottom: 0, trailing: 0)
+        case .left: return EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: lift)
+        case .right: return EdgeInsets(top: 0, leading: lift, bottom: 0, trailing: 0)
+        }
+    }
+
+    private func cornerRadius(for layout: DockLayout) -> CGFloat {
+        (layout.thickness * 0.42).rounded()
+    }
+
+    private func dividerCenter(offset: CGFloat, layout: DockLayout) -> CGPoint {
+        let interiorCenter = DockLayoutMetrics.crossPadding + layout.iconSize / 2
+        let cross: CGFloat = layout.edge == .left ? layout.thickness - interiorCenter : interiorCenter
+        return layout.isVertical ? CGPoint(x: cross, y: offset) : CGPoint(x: offset, y: cross)
+    }
+
+    @ViewBuilder
+    private func tile(for slot: DockSlot, layout: DockLayout) -> some View {
+        let scale = magnification(for: slot, layout: layout)
+        let isPressed = controller.pressedSlot == slot.kind
+        let isDropTarget = controller.dropTarget == slot.kind
+        let anchor = edgeAnchor(layout.edge)
+
+        switch slot.kind {
+        case .app(let id):
+            if id == DockPanelMetrics.externalPlaceholderID || id == controller.dragState?.draggedItemID {
+                Color.clear
+            } else if let item = appManager.item(withID: id) {
+                AppTileView(
+                    item: item,
+                    iconSize: slot.iconSize,
+                    edge: layout.edge,
+                    scale: scale,
+                    anchor: anchor,
+                    isPressed: isPressed,
+                    isDropTarget: isDropTarget,
+                    isLaunching: appManager.launchingIDs.contains(id)
+                )
+            }
+        case .tray(let id):
+            if let item = appManager.item(withID: id) {
+                IconImage(image: item.icon, size: slot.iconSize)
+                    .brightness(isPressed ? -0.2 : 0)
+                    .scaleEffect(scale, anchor: .center)
+                    .animation(.spring(response: 0.2, dampingFraction: 0.82), value: scale)
+            }
+        case .downloads:
+            DownloadsTileView(
+                files: files,
+                iconSize: slot.iconSize,
+                isOpen: controller.isDownloadsOpen,
+                isPressed: isPressed
+            )
+            .scaleEffect(scale, anchor: anchor)
+            .animation(.spring(response: 0.2, dampingFraction: 0.82), value: scale)
+        case .trash:
+            TrashTileView(
+                isFull: files.isTrashFull,
+                iconSize: slot.iconSize,
+                isPressed: isPressed,
+                isDropTarget: isDropTarget
+            )
+            .scaleEffect(scale, anchor: anchor)
+            .animation(.spring(response: 0.2, dampingFraction: 0.82), value: scale)
+        }
+    }
+
+    /// Smooth cosine wave around the pointer, like the native Dock's magnification.
+    private func magnification(for slot: DockSlot, layout: DockLayout) -> CGFloat {
+        guard settings.magnifyOnHover,
+              controller.dragState == nil,
+              let pointer = controller.pointerMainOffset else { return 1 }
+        let distance = abs(slot.mainCenter(vertical: layout.isVertical) - pointer)
+        let reach = layout.tileExtent * 2
+        guard distance < reach else { return 1 }
+        let eased = (1 + cos(Double(distance / reach) * .pi)) / 2
+        let peak: CGFloat = slot.section == .tray ? 0.3 : 0.22
+        return 1 + peak * CGFloat(eased)
+    }
+
+    private func edgeAnchor(_ edge: DockEdge) -> UnitPoint {
+        switch edge {
+        case .bottom: return .bottom
+        case .left: return .leading
+        case .right: return .trailing
+        }
+    }
+}
+
+private struct DockDivider: View {
+    let vertical: Bool
+    let length: CGFloat
+
+    var body: some View {
+        Capsule()
+            .fill(Color.primary.opacity(0.18))
+            .frame(width: vertical ? length : 1, height: vertical ? 1 : length)
+    }
+}
+
+// MARK: - Tiles
+
+struct IconImage: View {
+    let image: NSImage
+    let size: CGFloat
+
+    var body: some View {
+        Image(nsImage: image)
+            .resizable()
+            .interpolation(.high)
+            .aspectRatio(contentMode: .fit)
+            .frame(width: size, height: size)
+    }
+}
+
+private struct AppTileView: View {
+    let item: DockItem
+    let iconSize: CGFloat
+    let edge: DockEdge
+    let scale: CGFloat
+    let anchor: UnitPoint
+    let isPressed: Bool
+    let isDropTarget: Bool
+    let isLaunching: Bool
+
+    var body: some View {
+        ZStack {
+            RunningLight(state: lightState, edge: edge, iconSize: iconSize)
+                .offset(lightOffset)
+
+            IconImage(image: item.icon, size: iconSize)
+                .opacity(item.isHidden ? 0.5 : 1)
+                .brightness(isPressed ? -0.22 : 0)
+                .overlay {
+                    if isDropTarget {
+                        RoundedRectangle(cornerRadius: iconSize * 0.26, style: .continuous)
+                            .strokeBorder(Color.accentColor.opacity(0.9), lineWidth: 2)
+                            .padding(-3)
+                    }
+                }
+                .scaleEffect(scale * (isDropTarget ? 1.12 : 1), anchor: anchor)
+                .animation(.spring(response: 0.2, dampingFraction: 0.82), value: scale)
+                .animation(.spring(response: 0.22, dampingFraction: 0.7), value: isDropTarget)
+        }
+        .frame(width: iconSize, height: iconSize)
+    }
+
+    private var lightState: RunningLight.State {
+        if isLaunching { return .launching }
+        guard item.isRunning else { return .off }
+        if item.isActive { return .active }
+        if item.isHidden { return .hidden }
+        return .running
+    }
+
+    /// The light sits in the band between the icon and the screen edge.
+    private var lightOffset: CGSize {
+        let distance = iconSize / 2 + DockLayoutMetrics.crossPadding / 2 + 1.5
+        switch edge {
+        case .bottom: return CGSize(width: 0, height: distance)
+        case .left: return CGSize(width: -distance, height: 0)
+        case .right: return CGSize(width: distance, height: 0)
+        }
+    }
+}
+
+/// Running state expressed as light on the glass rather than coloured dots:
+/// a soft pool with a crisp core; the frontmost app glows brightest, a launching app breathes.
+struct RunningLight: View {
+    enum State: Equatable {
+        case off
+        case running
+        case active
+        case hidden
+        case launching
+    }
+
+    let state: State
+    let edge: DockEdge
+    let iconSize: CGFloat
+
+    @SwiftUI.State private var breathe = false
+
+    var body: some View {
+        let vertical = edge.isVertical
+        let coreLength: CGFloat = state == .active ? 12 : 4
+        let poolLength = iconSize * (state == .active ? 0.8 : 0.55)
+
+        ZStack {
+            Ellipse()
+                .fill(
+                    RadialGradient(
+                        colors: [glowColor.opacity(poolOpacity), glowColor.opacity(0)],
+                        center: .center,
+                        startRadius: 0,
+                        endRadius: poolLength / 2
+                    )
+                )
+                .frame(width: vertical ? 12 : poolLength, height: vertical ? poolLength : 12)
+
+            Capsule()
+                .fill(coreColor)
+                .frame(width: vertical ? 4 : coreLength, height: vertical ? coreLength : 4)
+                .overlay {
+                    if state == .hidden {
+                        Capsule().strokeBorder(Color.primary.opacity(0.55), lineWidth: 1)
+                    }
+                }
+                .shadow(color: glowColor.opacity(state == .active ? 0.7 : 0.35), radius: state == .active ? 4 : 2)
+        }
+        .opacity(state == .off ? 0 : (breathe ? 0.45 : 1))
+        .scaleEffect(breathe ? 1.25 : 1)
+        .animation(.spring(response: 0.3, dampingFraction: 0.8), value: state)
+        .onAppear { updateBreathing() }
+        .onChange(of: state) { _, _ in updateBreathing() }
+    }
+
+    private var glowColor: Color {
+        state == .active || state == .launching ? .accentColor : .primary
+    }
+
+    private var coreColor: Color {
+        switch state {
+        case .off: return .clear
+        case .active, .launching: return .accentColor
+        case .running: return Color.primary.opacity(0.78)
+        case .hidden: return Color.clear
+        }
+    }
+
+    private var poolOpacity: Double {
+        switch state {
+        case .off: return 0
+        case .active: return 0.42
+        case .launching: return 0.36
+        case .running: return 0.16
+        case .hidden: return 0.08
+        }
+    }
+
+    /// Breathes only while launching (bounded by the launch timeout), never while idle.
+    private func updateBreathing() {
+        if state == .launching {
+            withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) {
+                breathe = true
+            }
+        } else if breathe {
+            withAnimation(.easeOut(duration: 0.2)) {
+                breathe = false
+            }
+        }
+    }
+}
+
+private struct DownloadsTileView: View {
+    @ObservedObject var files: FileStackManager
+    let iconSize: CGFloat
+    let isOpen: Bool
+    let isPressed: Bool
+
+    var body: some View {
+        let recent = Array(files.downloads.prefix(3))
+        ZStack {
+            if recent.isEmpty {
+                IconImage(image: folderIcon, size: iconSize)
+            } else {
+                // Newest file on top, older ones fanned behind it.
+                ForEach(Array(recent.enumerated().reversed()), id: \.element.id) { index, entry in
+                    IconImage(image: files.preview(for: entry, pointSize: iconSize), size: iconSize * 0.82)
+                        .shadow(color: .black.opacity(0.18), radius: 2, y: 1)
+                        .rotationEffect(.degrees(isOpen ? 0 : fanAngle(index)))
+                        .offset(x: isOpen ? 0 : CGFloat(index) * 2.5, y: CGFloat(index) * -2)
+                }
+            }
+        }
+        .frame(width: iconSize, height: iconSize)
+        .brightness(isPressed ? -0.2 : 0)
+        .animation(.spring(response: 0.3, dampingFraction: 0.78), value: isOpen)
+    }
+
+    private func fanAngle(_ index: Int) -> Double {
+        [0, -9, 8][min(index, 2)]
+    }
+
+    private var folderIcon: NSImage {
+        if let url = files.downloadsURL {
+            return NSWorkspace.shared.icon(forFile: url.path)
+        }
+        return NSImage(named: NSImage.folderName) ?? NSImage()
+    }
+}
+
+private struct TrashTileView: View {
+    let isFull: Bool
+    let iconSize: CGFloat
+    let isPressed: Bool
+    let isDropTarget: Bool
+
+    var body: some View {
+        IconImage(image: trashIcon, size: iconSize)
+            .brightness(isPressed ? -0.2 : 0)
+            .scaleEffect(isDropTarget ? 1.12 : 1)
+            .animation(.spring(response: 0.22, dampingFraction: 0.7), value: isDropTarget)
+    }
+
+    private var trashIcon: NSImage {
+        let name = isFull ? NSImage.trashFullName : NSImage.trashEmptyName
+        return NSImage(named: name) ?? NSImage()
+    }
+}
+
+// MARK: - Overlays
+
+struct DockTooltip: View {
+    let text: String
+    let theme: AppearanceTheme
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+            .orbGlass(theme: theme, in: Capsule(style: .continuous), fallbackCornerRadius: 14)
+            .fixedSize()
+    }
+}
+
+private struct EdgeHintView: View {
+    let edge: DockEdge
+    let theme: AppearanceTheme
+
+    var body: some View {
+        Capsule(style: .continuous)
+            .fill(Color.primary.opacity(0.22))
+            .frame(width: edge.isVertical ? 4 : 46, height: edge.isVertical ? 46 : 4)
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.35), lineWidth: 0.5)
+            )
+    }
+}
+
+private struct FloatingDragIcon: View {
+    let image: NSImage
+    let size: CGFloat
+    let isRemoving: Bool
+    let theme: AppearanceTheme
+
+    var body: some View {
+        VStack(spacing: 6) {
+            IconImage(image: image, size: size)
+                .shadow(color: .black.opacity(0.25), radius: 8, y: 4)
+                .opacity(isRemoving ? 0.55 : 0.95)
+                .scaleEffect(isRemoving ? 0.86 : 1)
+            if isRemoving {
+                DockTooltip(text: "移除", theme: theme)
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+            }
+        }
+        .animation(.spring(response: 0.24, dampingFraction: 0.8), value: isRemoving)
+    }
+}
+
+// MARK: - AppKit Interaction Layer
+
+/// One AppKit view over the whole bar handles clicks, drags and file drops. Slots are resolved
+/// through the shared `DockLayout`, so hit areas always match what is drawn.
+struct DockInteractionOverlay: NSViewRepresentable {
+    let controller: DockController
+
+    func makeNSView(context: Context) -> DockInteractionView {
+        let view = DockInteractionView()
+        view.controller = controller
+        return view
+    }
+
+    func updateNSView(_ nsView: DockInteractionView, context: Context) {
+        nsView.controller = controller
+    }
+}
+
+final class DockInteractionView: NSView {
+    weak var controller: DockController?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        controller?.mouseDown(event: event, in: self)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        controller?.mouseDragged(event: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        controller?.mouseUp(event: event)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        controller?.rightMouseDown(event: event, in: self)
+    }
+
+    // MARK: Drag Destination
+
+    private func fileURLs(from info: NSDraggingInfo) -> [URL] {
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        return info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL] ?? []
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        draggingUpdated(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        controller?.draggingUpdated(
+            urls: fileURLs(from: sender),
+            windowPoint: sender.draggingLocation,
+            allowedOperations: sender.draggingSourceOperationMask
+        ) ?? []
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        controller?.endExternalDrop()
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { true }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        controller?.performDrop(urls: fileURLs(from: sender)) ?? false
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        controller?.endExternalDrop()
+    }
+}
