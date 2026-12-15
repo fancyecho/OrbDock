@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import ServiceManagement
 import SwiftUI
 
@@ -30,13 +31,17 @@ struct PreferencesView: View {
     @ObservedObject var updater = UpdateManager.shared
     @ObservedObject var hotKeyManager = HotKeyManager.shared
     @ObservedObject var accessibility = AccessibilityService.shared
+    @ObservedObject var previews = WindowPreviewService.shared
     @ObservedObject var navigation: PreferencesNavigation
 
     @State private var launchAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
     @State private var loginRequiresApproval: Bool = (SMAppService.mainApp.status == .requiresApproval)
     @State private var loginStatusNote: String? = nil
     @State private var showResetPinsConfirmation: Bool = false
+    @State private var hasRequestedCapture: Bool = false
     @Namespace private var tabNamespace
+    /// Picks up permissions granted in System Settings while this window stays open.
+    private let permissionPoll = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -65,7 +70,12 @@ struct PreferencesView: View {
             appManager.refresh()
             systemDock.syncStateFromSystem()
             accessibility.refreshTrust()
+            previews.refreshAuthorization()
             syncLoginItemStatus()
+        }
+        .onReceive(permissionPoll) { _ in
+            accessibility.refreshTrust()
+            previews.refreshAuthorization()
         }
         .alert("重新同步系统 Dock 应用？", isPresented: $showResetPinsConfirmation) {
             Button("重新同步", role: .destructive) {
@@ -209,7 +219,7 @@ struct PreferencesView: View {
 
                     Toggle("在其他应用中打字时立即收起", isOn: $settings.hideOnTyping)
                     if settings.hideOnTyping && !accessibility.isTrusted {
-                        permissionHint("需要辅助功能权限才能感知打字。")
+                        permissionHint("需要辅助功能权限才能感知打字。", action: accessibility.requestTrust)
                     }
                 }
             } header: {
@@ -274,6 +284,21 @@ struct PreferencesView: View {
                 Text("Dock 中显示")
             } footer: {
                 Text("托盘里是正在运行的菜单栏和后台应用；点击图标会直接弹出它的菜单栏菜单，即使图标被刘海挡住也能用。")
+            }
+
+            Section {
+                Toggle("悬停在应用上时显示窗口预览", isOn: $settings.showWindowPreviews)
+                if settings.showWindowPreviews && !previews.isCaptureAuthorized {
+                    permissionHint("没有屏幕录制权限时只显示窗口标题。", action: previews.requestCaptureAccess)
+                }
+                Toggle("显示未读角标", isOn: $settings.showBadges)
+                if settings.showBadges && !accessibility.isTrusted {
+                    permissionHint("角标需要辅助功能权限。", action: accessibility.requestTrust)
+                }
+            } header: {
+                Text("窗口与通知")
+            } footer: {
+                Text("在运行中的应用上停留片刻，它的窗口会从图标里长出来：点缩略图切换到那个窗口，悬停时左上角的红点可以直接关闭窗口。")
             }
 
             Section {
@@ -431,10 +456,61 @@ struct PreferencesView: View {
                     }
                 }
                 .padding(.vertical, 4)
+
+                HStack(spacing: 12) {
+                    Image(systemName: previews.isCaptureAuthorized ? "checkmark.shield.fill" : "rectangle.dashed.badge.record")
+                        .font(.system(size: 22))
+                        .foregroundStyle(previews.isCaptureAuthorized ? Color.green : Color.orange)
+                        .frame(width: 30)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("屏幕录制")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text(previews.isCaptureAuthorized || !hasRequestedCapture
+                             ? "只用来生成窗口预览缩略图，画面不会离开这台 Mac。"
+                             : "在系统设置中打开 OrbDock 的开关后，点右侧“重新启动”让授权生效。")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.secondary)
+                    }
+
+                    Spacer()
+
+                    if previews.isCaptureAuthorized {
+                        Text("已授权")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.secondary)
+                    } else if hasRequestedCapture {
+                        Button("重新启动") {
+                            AppRelauncher.relaunch()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    } else {
+                        Button("授权…") {
+                            hasRequestedCapture = true
+                            previews.requestCaptureAccess()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(.vertical, 4)
+
+                HStack {
+                    Text("权限状态没有刷新，或者功能还没生效？")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button("重新启动 OrbDock") {
+                        AppRelauncher.relaunch()
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11.5))
+                }
             } header: {
                 Text("权限")
             } footer: {
-                Text("第一次显示“下载”堆栈时，macOS 会询问是否允许 OrbDock 访问“下载”文件夹。")
+                Text("第一次显示“下载”堆栈时，macOS 会询问是否允许 OrbDock 访问“下载”文件夹；第一次清倒废纸篓时，会询问是否允许 OrbDock 控制“访达”。")
             }
         }
         .formStyle(.grouped)
@@ -495,6 +571,7 @@ struct PreferencesView: View {
 
                 Section("操作速查") {
                     LabeledContent("唤出 Dock") { shortcutCap("推压屏幕边缘") }
+                    LabeledContent("窗口预览") { shortcutCap("在运行中的应用上停留") }
                     LabeledContent("显示 / 收起 Dock") { shortcutCap(settings.hotkeyOption.displayName) }
                     LabeledContent("调整顺序 / 移除") { shortcutCap("拖动图标 / 拖出 Dock") }
                     LabeledContent("用某个应用打开文件") { shortcutCap("把文件拖到图标上") }
@@ -564,13 +641,13 @@ struct PreferencesView: View {
 
     // MARK: - Helpers
 
-    private func permissionHint(_ text: String) -> some View {
+    private func permissionHint(_ text: String, action: @escaping () -> Void) -> some View {
         HStack {
             Label(text, systemImage: "exclamationmark.circle.fill")
                 .font(.system(size: 11.5))
                 .foregroundColor(.orange)
             Spacer()
-            Button("授权…") { accessibility.requestTrust() }
+            Button("授权…", action: action)
                 .buttonStyle(.bordered)
                 .controlSize(.small)
         }

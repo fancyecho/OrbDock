@@ -31,12 +31,12 @@ final class DockLayoutTests: XCTestCase {
         XCTAssertEqual(layout.slots.map(\.kind), [
             .app("finder"), .app("safari"), .app("notes"),
             .app("xcode"), .app("music"),
-            .tray("t1"), .tray("t2"), .tray("t3"),
+            .trayStack,
             .downloads, .trash
         ])
         XCTAssertEqual(layout.dividerOffsets.count, 3)
         XCTAssertEqual(layout.slots.map(\.section), [
-            .pinned, .pinned, .pinned, .running, .running, .tray, .tray, .tray, .files, .files
+            .pinned, .pinned, .pinned, .running, .running, .tray, .files, .files
         ])
     }
 
@@ -50,11 +50,9 @@ final class DockLayoutTests: XCTestCase {
         let m = DockLayoutMetrics.self
         let layout = DockLayout.make(input())
         let tileExtent = 48 + m.tileGap
-        let trayIcon = (48 * m.trayIconRatio).rounded()
-        let trayColumns: CGFloat = 2 // three items in two lanes
+        // 3 pinned + 2 running + 1 tray tile + downloads + trash.
         let expected = m.endPadding * 2
-            + 7 * tileExtent
-            + trayColumns * (trayIcon + m.trayCellGap)
+            + 8 * tileExtent
             + 3 * m.dividerExtent
         XCTAssertEqual(layout.length, expected, accuracy: 0.001)
         XCTAssertEqual(layout.thickness, m.thickness(forIconSize: 48))
@@ -81,8 +79,7 @@ final class DockLayoutTests: XCTestCase {
             for slot in layout.slots {
                 XCTAssertTrue(bounds.insetBy(dx: -0.01, dy: -0.01).contains(slot.frame), "\(edge) \(slot.kind)")
             }
-            let appSlots = layout.slots.filter { $0.section != .tray }
-            for (a, b) in zip(appSlots, appSlots.dropFirst()) {
+            for (a, b) in zip(layout.slots, layout.slots.dropFirst()) {
                 XCTAssertFalse(a.frame.insetBy(dx: 0.01, dy: 0.01).intersects(b.frame), "\(edge) overlap")
             }
         }
@@ -110,19 +107,27 @@ final class DockLayoutTests: XCTestCase {
         XCTAssertEqual(right.slots[0].iconCenter.x, m.crossPadding + 24, accuracy: 0.001)
     }
 
-    func testTrayPacksIntoTwoLanes() {
-        let layout = DockLayout.make(input(tray: ["a", "b", "c", "d", "e"]))
-        let tray = layout.slots.filter { $0.section == .tray }
-        XCTAssertEqual(tray.count, 5)
-        XCTAssertEqual(Set(tray.map { $0.iconCenter.y }).count, 2, "two lanes across the bar")
-        XCTAssertEqual(Set(tray.map { $0.iconCenter.x }).count, 3, "five items need three columns")
-        XCTAssertEqual(tray[0].iconCenter.x, tray[1].iconCenter.x, "items fill a column before moving on")
+    func testTrayCollapsesIntoOneFullSizeTile() {
+        let many = DockLayout.make(input(tray: (0..<12).map { "tray\($0)" }))
+        let trayTiles = many.slots.filter { $0.section == .tray }
+        XCTAssertEqual(trayTiles.map(\.kind), [.trayStack])
+        XCTAssertEqual(trayTiles[0].iconSize, many.iconSize)
+        XCTAssertEqual(trayTiles[0].iconCenter.y, many.slots[0].iconCenter.y, accuracy: 0.001, "tray sits on the icon line")
+
+        let few = DockLayout.make(input(tray: ["solo"]))
+        XCTAssertEqual(few.length, many.length, accuracy: 0.001, "tray count never changes the Dock length")
     }
 
-    func testSingleTrayItemSitsOnTheIconLine() {
-        let layout = DockLayout.make(input(tray: ["solo"]))
-        let tray = layout.slots.first { $0.section == .tray }!
-        XCTAssertEqual(tray.iconCenter.y, layout.slots[0].iconCenter.y, accuracy: 0.001)
+    func testNoTrayAppsMeansNoTrayTile() {
+        let layout = DockLayout.make(input(tray: []))
+        XCTAssertFalse(layout.slots.contains { $0.kind == .trayStack })
+    }
+
+    func testStackKinds() {
+        XCTAssertTrue(DockSlotKind.trayStack.isStack)
+        XCTAssertTrue(DockSlotKind.downloads.isStack)
+        XCTAssertFalse(DockSlotKind.trash.isStack)
+        XCTAssertFalse(DockSlotKind.app("x").isStack)
     }
 
     func testPinnedInsertionIndex() {

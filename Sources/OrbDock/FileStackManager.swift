@@ -193,6 +193,32 @@ final class FileStackManager: ObservableObject {
         NSWorkspace.shared.open(trash)
     }
 
+    /// Asks Finder to empty the Trash (the only sanctioned way: ~/.Trash itself is protected).
+    /// Callers must confirm with the user first — this cannot be undone.
+    func emptyTrash(completion: @escaping (Bool) -> Void) {
+        ioQueue.async { [weak self] in
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            process.arguments = ["-e", "tell application \"Finder\" to empty trash"]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            var succeeded = false
+            if (try? process.run()) != nil {
+                process.waitUntilExit()
+                succeeded = process.terminationStatus == 0
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if succeeded {
+                    self.trashKnownFull = false
+                    self.isTrashFull = false
+                }
+                self.refreshTrash()
+                completion(succeeded)
+            }
+        }
+    }
+
     func moveToTrash(_ urls: [URL], completion: ((Bool) -> Void)? = nil) {
         guard !urls.isEmpty else { return }
         NSWorkspace.shared.recycle(urls) { [weak self] _, error in

@@ -8,12 +8,15 @@ struct DockRootView: View {
     @ObservedObject var settings: OrbDockSettings
     @ObservedObject var appManager: AppManager
     @ObservedObject var files: FileStackManager
+    @ObservedObject var badges: DockBadgeService
+    @Namespace private var glassNamespace
 
     init(controller: DockController) {
         self.controller = controller
         self.settings = controller.settings
         self.appManager = controller.appManager
         self.files = controller.files
+        self.badges = controller.badges
     }
 
     var body: some View {
@@ -30,11 +33,17 @@ struct DockRootView: View {
                     .transition(.opacity)
             }
 
-            OrbGlassGroup {
+            // Spacing lets the window-strip droplet fuse with the bar while it grows out of it;
+            // at rest every glass shape sits farther apart than this, so nothing blobs together.
+            OrbGlassGroup(spacing: 10) {
                 ZStack(alignment: .topLeading) {
-                    DockBarView(controller: controller, settings: settings, appManager: appManager, files: files)
+                    DockBarView(controller: controller, settings: settings, appManager: appManager, files: files, badges: badges)
                         .frame(width: bar.width, height: bar.height)
                         .position(x: bar.midX, y: bar.midY)
+
+                    if let strip = controller.windowStrip {
+                        windowStripLayer(strip)
+                    }
 
                     if let label = tooltip {
                         DockTooltip(text: label.text, theme: settings.appearanceTheme)
@@ -64,6 +73,49 @@ struct DockRootView: View {
         .animation(.spring(response: 0.3, dampingFraction: 0.86), value: layout)
         .animation(.easeOut(duration: 0.2), value: showsEdgeHint)
         .applyOrbColorScheme(settings.appearanceTheme)
+    }
+
+    // MARK: Window Strip
+
+    @ViewBuilder
+    private func windowStripLayer(_ strip: WindowStripState) -> some View {
+        let theme = settings.appearanceTheme
+        switch strip.phase {
+        case .bud:
+            Capsule(style: .continuous)
+                .fill(Color.primary.opacity(0.001))
+                .frame(width: strip.budFrame.width, height: strip.budFrame.height)
+                .orbGlass(theme: theme, in: Capsule(style: .continuous), fallbackCornerRadius: 6,
+                          morphID: "windowStrip", in: glassNamespace)
+                .position(x: strip.budFrame.midX, y: strip.budFrame.midY)
+                .transition(.opacity)
+        case .open:
+            WindowStripView(
+                state: strip,
+                appIcon: appManager.item(withID: strip.appID)?.icon ?? NSImage(),
+                previews: controller.previews
+            )
+            .frame(width: strip.frame.width, height: strip.frame.height)
+            .orbGlass(theme: theme, in: RoundedRectangle(cornerRadius: 22, style: .continuous), fallbackCornerRadius: 22,
+                      morphID: "windowStrip", in: glassNamespace)
+            .overlay(WindowStripInteractionOverlay(controller: controller))
+            .position(x: strip.frame.midX, y: strip.frame.midY)
+            .transition(stripFallbackTransition)
+        }
+    }
+
+    /// Before macOS 26 there is no glass morph, so the strip scales out of the icon instead.
+    private var stripFallbackTransition: AnyTransition {
+        if #available(macOS 26.0, *) {
+            return .identity
+        }
+        let anchor: UnitPoint
+        switch settings.dockEdge {
+        case .bottom: anchor = .bottom
+        case .left: anchor = .leading
+        case .right: anchor = .trailing
+        }
+        return .scale(scale: 0.6, anchor: anchor).combined(with: .opacity)
     }
 
     // MARK: Edge Hint & Hidden Placement
@@ -102,8 +154,9 @@ struct DockRootView: View {
 
     private var tooltip: TooltipPlacement? {
         guard controller.dragState == nil,
+              controller.windowStrip == nil,
               let kind = controller.hoveredSlot,
-              !controller.isDownloadsOpen || kind != .downloads,
+              controller.openStack != kind,
               let slot = controller.layout.slot(for: kind),
               let text = title(for: kind) else { return nil }
 
@@ -146,8 +199,10 @@ struct DockRootView: View {
 
     private func title(for kind: DockSlotKind) -> String? {
         switch kind {
-        case .app(let id), .tray(let id):
+        case .app(let id):
             return appManager.item(withID: id)?.name
+        case .trayStack:
+            return "菜单栏应用 · \(appManager.trayItems.count)"
         case .downloads:
             return "下载"
         case .trash:
@@ -172,6 +227,7 @@ struct DockBarView: View {
     @ObservedObject var settings: OrbDockSettings
     @ObservedObject var appManager: AppManager
     @ObservedObject var files: FileStackManager
+    @ObservedObject var badges: DockBadgeService
 
     var body: some View {
         let layout = controller.layout
@@ -234,21 +290,24 @@ struct DockBarView: View {
                     anchor: anchor,
                     isPressed: isPressed,
                     isDropTarget: isDropTarget,
-                    isLaunching: appManager.launchingIDs.contains(id)
+                    isLaunching: appManager.launchingIDs.contains(id),
+                    badge: settings.showBadges ? badges.badge(for: item) : nil
                 )
             }
-        case .tray(let id):
-            if let item = appManager.item(withID: id) {
-                IconImage(image: item.icon, size: slot.iconSize)
-                    .brightness(isPressed ? -0.2 : 0)
-                    .scaleEffect(scale, anchor: .center)
-                    .animation(.spring(response: 0.2, dampingFraction: 0.82), value: scale)
-            }
+        case .trayStack:
+            TrayStackTileView(
+                items: appManager.trayItems,
+                iconSize: slot.iconSize,
+                isOpen: controller.openStack == .trayStack,
+                isPressed: isPressed
+            )
+            .scaleEffect(scale, anchor: anchor)
+            .animation(.spring(response: 0.2, dampingFraction: 0.82), value: scale)
         case .downloads:
             DownloadsTileView(
                 files: files,
                 iconSize: slot.iconSize,
-                isOpen: controller.isDownloadsOpen,
+                isOpen: controller.openStack == .downloads,
                 isPressed: isPressed
             )
             .scaleEffect(scale, anchor: anchor)
@@ -274,8 +333,7 @@ struct DockBarView: View {
         let reach = layout.tileExtent * 2
         guard distance < reach else { return 1 }
         let eased = (1 + cos(Double(distance / reach) * .pi)) / 2
-        let peak: CGFloat = slot.section == .tray ? 0.3 : 0.22
-        return 1 + peak * CGFloat(eased)
+        return 1 + 0.22 * CGFloat(eased)
     }
 
     private func edgeAnchor(_ edge: DockEdge) -> UnitPoint {
@@ -322,6 +380,7 @@ private struct AppTileView: View {
     let isPressed: Bool
     let isDropTarget: Bool
     let isLaunching: Bool
+    let badge: String?
 
     var body: some View {
         ZStack {
@@ -338,6 +397,14 @@ private struct AppTileView: View {
                             .padding(-3)
                     }
                 }
+                .overlay(alignment: .topTrailing) {
+                    if let badge {
+                        BadgeView(text: badge, iconSize: iconSize)
+                            .offset(x: iconSize * 0.12, y: -iconSize * 0.08)
+                            .transition(.scale(scale: 0.4).combined(with: .opacity))
+                    }
+                }
+                .animation(.spring(response: 0.3, dampingFraction: 0.6), value: badge)
                 .scaleEffect(scale * (isDropTarget ? 1.12 : 1), anchor: anchor)
                 .animation(.spring(response: 0.2, dampingFraction: 0.82), value: scale)
                 .animation(.spring(response: 0.22, dampingFraction: 0.7), value: isDropTarget)
@@ -449,6 +516,118 @@ struct RunningLight: View {
                 breathe = false
             }
         }
+    }
+}
+
+/// Notification badge in the system Dock's visual language, scaled to the icon.
+private struct BadgeView: View {
+    let text: String
+    let iconSize: CGFloat
+
+    var body: some View {
+        let height = max(14, iconSize * 0.36)
+        Text(text)
+            .font(.system(size: height * 0.62, weight: .semibold, design: .rounded))
+            .monospacedDigit()
+            .foregroundStyle(.white)
+            .lineLimit(1)
+            .padding(.horizontal, text.count > 1 ? height * 0.3 : 0)
+            .frame(minWidth: height, minHeight: height)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(Color(red: 1.0, green: 0.23, blue: 0.19))
+                    .shadow(color: .black.opacity(0.25), radius: 1.5, y: 0.5)
+            )
+            .fixedSize()
+    }
+}
+
+/// The tray as one calm tile: a translucent well holding up to four app icons, like a folder.
+/// It keeps the Dock's rhythm of equal tiles instead of a cluster of tiny icons.
+private struct TrayStackTileView: View {
+    let items: [DockItem]
+    let iconSize: CGFloat
+    let isOpen: Bool
+    let isPressed: Bool
+
+    private enum Cell: Identifiable {
+        case icon(DockItem)
+        case overflow(Int)
+
+        var id: String {
+            switch self {
+            case .icon(let item): return item.id
+            case .overflow(let count): return "overflow-\(count)"
+            }
+        }
+    }
+
+    var body: some View {
+        let wellSize = iconSize * 0.9
+        let corner = wellSize * 0.27
+        ZStack {
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .fill(Color.primary.opacity(isOpen ? 0.16 : 0.085))
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .strokeBorder(Color.primary.opacity(isOpen ? 0.22 : 0.13), lineWidth: 0.6)
+            mosaic(wellSize: wellSize)
+        }
+        .frame(width: wellSize, height: wellSize)
+        .frame(width: iconSize, height: iconSize)
+        .brightness(isPressed ? -0.15 : 0)
+        .animation(.easeOut(duration: 0.18), value: isOpen)
+    }
+
+    @ViewBuilder
+    private func mosaic(wellSize: CGFloat) -> some View {
+        if items.count == 1, let only = items.first {
+            IconImage(image: only.icon, size: wellSize * 0.66)
+        } else {
+            let cellSize = wellSize * 0.36
+            let gap = wellSize * 0.08
+            let rows = cells.chunked(into: 2)
+            VStack(spacing: gap) {
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    HStack(spacing: gap) {
+                        ForEach(row) { cell in
+                            cellView(cell, size: cellSize)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Up to four icons; with more apps the last cell becomes a "+N" count.
+    private var cells: [Cell] {
+        if items.count <= 4 {
+            return items.map { .icon($0) }
+        }
+        return items.prefix(3).map { .icon($0) } + [.overflow(items.count - 3)]
+    }
+
+    @ViewBuilder
+    private func cellView(_ cell: Cell, size: CGFloat) -> some View {
+        switch cell {
+        case .icon(let item):
+            IconImage(image: item.icon, size: size)
+        case .overflow(let count):
+            Text("+\(count)")
+                .font(.system(size: size * 0.42, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(.primary.opacity(0.78))
+                .frame(width: size, height: size)
+                .background(
+                    RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                        .fill(Color.primary.opacity(0.1))
+                )
+        }
+    }
+}
+
+private extension Array {
+    func chunked(into size: Int) -> [[Element]] {
+        stride(from: 0, to: count, by: size).map { Array(self[$0..<Swift.min($0 + size, count)]) }
     }
 }
 

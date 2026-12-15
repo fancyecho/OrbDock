@@ -65,6 +65,8 @@ cat > "${CONTENTS_DIR}/Info.plist" << EOF
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>OrbDock 需要请访达清倒废纸篓。</string>
     <key>NSDownloadsFolderUsageDescription</key>
     <string>OrbDock 会在 Dock 中显示“下载”堆栈，需要读取“下载”文件夹里最近的文件。</string>
 </dict>
@@ -73,10 +75,11 @@ EOF
 
 # Sign bundle cleanly: defaults to ad-hoc ("-"), or honors SIGN_IDENTITY="Developer ID Application: ..."
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+ENTITLEMENTS="${PROJECT_DIR}/OrbDock.entitlements"
 if [ "${SIGN_IDENTITY}" = "-" ]; then
-    codesign --force --deep --sign - "${APP_BUNDLE}"
+    codesign --force --deep --entitlements "${ENTITLEMENTS}" --sign - "${APP_BUNDLE}"
 else
-    codesign --force --deep --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"
+    codesign --force --deep --options runtime --timestamp --entitlements "${ENTITLEMENTS}" --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"
 fi
 codesign --verify --deep --strict "${APP_BUNDLE}"
 

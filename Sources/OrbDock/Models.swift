@@ -227,6 +227,8 @@ final class OrbDockSettings: ObservableObject {
         static let showDownloads = "orbdock.dock.showDownloads"
         static let showTrash = "orbdock.dock.showTrash"
         static let hideOnTyping = "orbdock.dock.hideOnTyping"
+        static let showWindowPreviews = "orbdock.dock.showWindowPreviews"
+        static let showBadges = "orbdock.dock.showBadges"
         static let hiddenTrayIDs = "orbdock.dock.hiddenTrayIDs"
         static let restoreSystemDockOnQuit = "orbdock.restoreSystemDockOnQuit"
         static let hasCompletedOnboarding = "orbdock.dock.onboarded.v1"
@@ -296,6 +298,14 @@ final class OrbDockSettings: ObservableObject {
         didSet { defaults.set(hideOnTyping, forKey: Key.hideOnTyping) }
     }
 
+    @Published var showWindowPreviews: Bool {
+        didSet { defaults.set(showWindowPreviews, forKey: Key.showWindowPreviews) }
+    }
+
+    @Published var showBadges: Bool {
+        didSet { defaults.set(showBadges, forKey: Key.showBadges) }
+    }
+
     @Published var hiddenTrayIDs: [String] {
         didSet { defaults.set(hiddenTrayIDs, forKey: Key.hiddenTrayIDs) }
     }
@@ -340,6 +350,8 @@ final class OrbDockSettings: ObservableObject {
         self.showDownloads = storedBool(Key.showDownloads, default: true)
         self.showTrash = storedBool(Key.showTrash, default: true)
         self.hideOnTyping = storedBool(Key.hideOnTyping, default: true)
+        self.showWindowPreviews = storedBool(Key.showWindowPreviews, default: true)
+        self.showBadges = storedBool(Key.showBadges, default: true)
         self.hiddenTrayIDs = defaults.stringArray(forKey: Key.hiddenTrayIDs) ?? []
         self.restoreSystemDockOnQuit = storedBool(Key.restoreSystemDockOnQuit, default: true)
     }

@@ -75,21 +75,14 @@ enum DockMenus {
         return menu
     }
 
-    // MARK: Tray Tiles
+    // MARK: Tray Tile
 
-    static func trayMenu(for item: DockItem, controller: DockController) -> NSMenu {
-        let menu = NSMenu(title: item.name)
-        let apps = controller.appManager
-
-        if let pid = item.pid {
-            menu.addItem(ClosureMenuItem(title: "打开菜单栏菜单") { apps.openMenuBarApp(item, pid: pid) })
-        }
-        menu.addItem(ClosureMenuItem(title: "固定到 Dock") { apps.pin(item, at: nil) })
-        menu.addItem(ClosureMenuItem(title: "在访达中显示") { apps.revealInFinder(item) })
+    static func trayStackMenu(controller: DockController) -> NSMenu {
+        let menu = NSMenu(title: "菜单栏应用")
+        menu.addItem(ClosureMenuItem(title: "打开托盘") { controller.toggleStack(.trayStack) })
+        menu.addItem(ClosureMenuItem(title: "管理托盘中隐藏的应用…") { controller.openPreferences(tab: .content) })
         menu.addItem(.separator())
-        menu.addItem(ClosureMenuItem(title: "不在托盘中显示") { apps.hideFromTray(item) })
-        menu.addItem(.separator())
-        addQuitItems(to: menu, for: item, apps: apps)
+        menu.addItem(ClosureMenuItem(title: "在 Dock 中隐藏托盘") { controller.settings.showTray = false })
         return menu
     }
 
@@ -110,6 +103,7 @@ enum DockMenus {
     static func trashMenu(controller: DockController) -> NSMenu {
         let menu = NSMenu(title: "废纸篓")
         menu.addItem(ClosureMenuItem(title: "打开废纸篓") { controller.files.openTrash() })
+        menu.addItem(ClosureMenuItem(title: "清倒废纸篓…") { controller.confirmEmptyTrash() })
         menu.addItem(.separator())
         menu.addItem(ClosureMenuItem(title: "在 Dock 中隐藏废纸篓") { controller.settings.showTrash = false })
         return menu

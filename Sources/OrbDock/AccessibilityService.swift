@@ -5,9 +5,12 @@ import Combine
 /// A window owned by another app, as reported by the Accessibility API.
 struct AppWindowInfo {
     let element: AXUIElement
+    let windowID: CGWindowID?
     let title: String
     let isMinimized: Bool
     let isMain: Bool
+    /// Global frame with a top-left origin (Quartz coordinates), when the app reports one.
+    let frame: CGRect?
 }
 
 /// Thin, defensive wrapper around the Accessibility API.
@@ -20,7 +23,7 @@ final class AccessibilityService: ObservableObject {
 
     @Published private(set) var isTrusted: Bool = AXIsProcessTrusted()
 
-    private static let messagingTimeout: Float = 0.3
+    static let messagingTimeout: Float = 0.3
     private let pressQueue = DispatchQueue(label: "com.orbdock.ax.press", qos: .userInitiated)
     private var hasPromptedThisSession = false
 
@@ -57,20 +60,25 @@ final class AccessibilityService: ObservableObject {
 
     // MARK: - Windows
 
+    /// Standard windows of an app on the current Space, plus its minimized windows.
     func windows(of pid: pid_t) -> [AppWindowInfo] {
         guard refreshTrust() else { return [] }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, Self.messagingTimeout)
-        guard let elements = Self.elements(app, kAXWindowsAttribute) else { return [] }
+        guard let elements = AXAttribute.elements(app, kAXWindowsAttribute) else { return [] }
 
         return elements.compactMap { window in
-            let subrole: String? = Self.value(window, kAXSubroleAttribute)
+            let subrole: String? = AXAttribute.value(window, kAXSubroleAttribute)
             let allowed = [kAXStandardWindowSubrole, kAXDialogSubrole]
             if let subrole, !allowed.contains(subrole) { return nil }
-            let title: String = Self.value(window, kAXTitleAttribute) ?? ""
-            let minimized: Bool = Self.value(window, kAXMinimizedAttribute) ?? false
-            let main: Bool = Self.value(window, kAXMainAttribute) ?? false
-            return AppWindowInfo(element: window, title: title, isMinimized: minimized, isMain: main)
+            return AppWindowInfo(
+                element: window,
+                windowID: AXAttribute.windowID(of: window),
+                title: AXAttribute.value(window, kAXTitleAttribute) ?? "",
+                isMinimized: AXAttribute.value(window, kAXMinimizedAttribute) ?? false,
+                isMain: AXAttribute.value(window, kAXMainAttribute) ?? false,
+                frame: AXAttribute.frame(of: window)
+            )
         }
     }
 
@@ -80,11 +88,35 @@ final class AccessibilityService: ObservableObject {
         if window.isMinimized {
             AXUIElementSetAttributeValue(window.element, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
         }
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, Self.messagingTimeout)
-        AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        activate(pid: pid)
         AXUIElementSetAttributeValue(window.element, kAXMainAttribute as CFString, kCFBooleanTrue)
         AXUIElementPerformAction(window.element, kAXRaiseAction as CFString)
+    }
+
+    /// Makes an app frontmost without relying on cooperative activation.
+    @discardableResult
+    func activate(pid: pid_t) -> Bool {
+        guard refreshTrust() else { return false }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, Self.messagingTimeout)
+        return AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue) == .success
+    }
+
+    func setMinimized(_ window: AppWindowInfo, _ minimized: Bool) {
+        guard refreshTrust() else { return }
+        AXUIElementSetAttributeValue(
+            window.element,
+            kAXMinimizedAttribute as CFString,
+            minimized ? kCFBooleanTrue : kCFBooleanFalse
+        )
+    }
+
+    /// Presses the window's close button (the app may still ask to save).
+    @discardableResult
+    func close(_ window: AppWindowInfo) -> Bool {
+        guard refreshTrust(),
+              let button = AXAttribute.element(window.element, kAXCloseButtonAttribute) else { return false }
+        return AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
     }
 
     /// Restores every minimized window of the app. Returns how many were restored.
@@ -128,26 +160,28 @@ final class AccessibilityService: ObservableObject {
     private func menuBarExtraItems(of pid: pid_t) -> [AXUIElement] {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, Self.messagingTimeout)
-        guard let extras = Self.element(app, "AXExtrasMenuBar") else { return [] }
-        return Self.elements(extras, kAXChildrenAttribute) ?? []
+        guard let extras = AXAttribute.element(app, "AXExtrasMenuBar") else { return [] }
+        return AXAttribute.elements(extras, kAXChildrenAttribute) ?? []
     }
+}
 
-    // MARK: - Attribute Helpers
+// MARK: - Attribute Helpers
 
-    private static func value<T>(_ element: AXUIElement, _ attribute: String) -> T? {
+enum AXAttribute {
+    static func value<T>(_ element: AXUIElement, _ attribute: String) -> T? {
         var raw: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &raw) == .success else { return nil }
         return raw as? T
     }
 
-    private static func element(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+    static func element(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
         var raw: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &raw) == .success,
               let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
         return unsafeBitCast(raw, to: AXUIElement.self)
     }
 
-    private static func elements(_ element: AXUIElement, _ attribute: String) -> [AXUIElement]? {
+    static func elements(_ element: AXUIElement, _ attribute: String) -> [AXUIElement]? {
         var raw: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &raw) == .success,
               let array = raw as? [AnyObject] else { return nil }
@@ -155,5 +189,38 @@ final class AccessibilityService: ObservableObject {
             guard CFGetTypeID(item) == AXUIElementGetTypeID() else { return nil }
             return unsafeBitCast(item, to: AXUIElement.self)
         }
+    }
+
+    static func frame(of element: AXUIElement) -> CGRect? {
+        guard let positionValue = axValue(element, kAXPositionAttribute),
+              let sizeValue = axValue(element, kAXSizeAttribute) else { return nil }
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(positionValue, .cgPoint, &origin),
+              AXValueGetValue(sizeValue, .cgSize, &size) else { return nil }
+        return CGRect(origin: origin, size: size)
+    }
+
+    private static func axValue(_ element: AXUIElement, _ attribute: String) -> AXValue? {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &raw) == .success,
+              let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+        return unsafeBitCast(raw, to: AXValue.self)
+    }
+
+    /// `_AXUIElementGetWindow` maps an AX window to its CGWindowID. It is private but long-stable
+    /// API used across the window-management ecosystem; it is resolved at runtime so a missing
+    /// symbol only disables ID matching (frame matching is the fallback).
+    private typealias GetWindowFunction = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+    private static let getWindowFunction: GetWindowFunction? = {
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow") else { return nil }
+        return unsafeBitCast(symbol, to: GetWindowFunction.self)
+    }()
+
+    static func windowID(of element: AXUIElement) -> CGWindowID? {
+        guard let getWindowFunction else { return nil }
+        var windowID: CGWindowID = 0
+        guard getWindowFunction(element, &windowID) == .success, windowID != 0 else { return nil }
+        return windowID
     }
 }

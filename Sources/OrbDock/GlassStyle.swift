@@ -30,12 +30,21 @@ struct OrbGlassModifier<S: InsettableShape>: ViewModifier {
     let shape: S
     let interactive: Bool
     let fallbackCornerRadius: CGFloat
+    var glassID: String? = nil
+    var namespace: Namespace.ID? = nil
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(macOS 26.0, *) {
-            content
-                .glassEffect(resolvedGlass, in: shape)
+            if let glassID, let namespace {
+                // Shapes sharing an ID inside one GlassEffectContainer morph into each other.
+                content
+                    .glassEffect(resolvedGlass, in: shape)
+                    .glassEffectID(glassID, in: namespace)
+            } else {
+                content
+                    .glassEffect(resolvedGlass, in: shape)
+            }
         } else {
             content
                 .background(
@@ -71,13 +80,17 @@ extension View {
         theme: AppearanceTheme,
         in shape: S,
         interactive: Bool = false,
-        fallbackCornerRadius: CGFloat = 24
+        fallbackCornerRadius: CGFloat = 24,
+        morphID: String? = nil,
+        in namespace: Namespace.ID? = nil
     ) -> some View {
         modifier(OrbGlassModifier(
             theme: theme,
             shape: shape,
             interactive: interactive,
-            fallbackCornerRadius: fallbackCornerRadius
+            fallbackCornerRadius: fallbackCornerRadius,
+            glassID: morphID,
+            namespace: namespace
         ))
     }
 

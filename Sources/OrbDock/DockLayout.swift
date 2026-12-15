@@ -10,7 +10,8 @@ enum DockSection: Int, CaseIterable {
 
 enum DockSlotKind: Hashable {
     case app(String)
-    case tray(String)
+    /// All menu-bar / background apps, gathered into one tile that opens a panel.
+    case trayStack
     case downloads
     case trash
 
@@ -19,9 +20,9 @@ enum DockSlotKind: Hashable {
         return nil
     }
 
-    var trayID: String? {
-        if case .tray(let id) = self { return id }
-        return nil
+    /// Tiles that open a panel when clicked.
+    var isStack: Bool {
+        self == .trayStack || self == .downloads
     }
 }
 
@@ -49,9 +50,6 @@ enum DockLayoutMetrics {
     /// Band between the icons and the screen edge that holds the running-state light.
     static let indicatorBand: CGFloat = 6
     static let dividerExtent: CGFloat = 15
-    static let trayIconRatio: CGFloat = 0.42
-    static let trayCellGap: CGFloat = 6
-    static let trayLaneGap: CGFloat = 4
     static let minimumIconSize: CGFloat = 16
     static let minimumLength: CGFloat = 72
 
@@ -65,6 +63,7 @@ struct DockLayoutInput: Equatable {
     var iconSize: CGFloat
     var pinnedIDs: [String]
     var runningIDs: [String]
+    /// Only presence matters: any tray apps collapse into a single tray tile.
     var trayIDs: [String]
     var showDownloads: Bool
     var showTrash: Bool
@@ -77,7 +76,6 @@ struct DockLayoutInput: Equatable {
 struct DockLayout: Equatable {
     let edge: DockEdge
     let iconSize: CGFloat
-    let trayIconSize: CGFloat
     let length: CGFloat
     let thickness: CGFloat
     let slots: [DockSlot]
@@ -99,126 +97,58 @@ struct DockLayout: Equatable {
 
     static func make(_ input: DockLayoutInput) -> DockLayout {
         let m = DockLayoutMetrics.self
-        let filesCount = (input.showDownloads ? 1 : 0) + (input.showTrash ? 1 : 0)
-        let appTileCount = input.pinnedIDs.count + input.runningIDs.count + filesCount
-        let trayCount = input.trayIDs.count
-        let trayLanes = trayCount > 1 ? 2 : 1
-        let trayColumns = trayCount == 0 ? 0 : (trayCount + trayLanes - 1) / trayLanes
-
-        let sectionCounts: [DockSection: Int] = [
-            .pinned: input.pinnedIDs.count,
-            .running: input.runningIDs.count,
-            .tray: trayCount,
-            .files: filesCount
+        let sectionTiles: [DockSection: [DockSlotKind]] = [
+            .pinned: input.pinnedIDs.map { .app($0) },
+            .running: input.runningIDs.map { .app($0) },
+            .tray: input.trayIDs.isEmpty ? [] : [.trayStack],
+            .files: (input.showDownloads ? [DockSlotKind.downloads] : []) + (input.showTrash ? [.trash] : [])
         ]
-        let nonEmptySections = DockSection.allCases.filter { (sectionCounts[$0] ?? 0) > 0 }
+        let nonEmptySections = DockSection.allCases.filter { !(sectionTiles[$0] ?? []).isEmpty }
+        let tileCount = nonEmptySections.reduce(0) { $0 + (sectionTiles[$1]?.count ?? 0) }
         let dividerCount = max(nonEmptySections.count - 1, 0)
 
-        // Length is linear in the icon size: L(s) = s * coefficient + constant.
-        let coefficient = CGFloat(appTileCount) + m.trayIconRatio * CGFloat(trayColumns)
-        let constant = m.endPadding * 2
-            + CGFloat(appTileCount) * m.tileGap
-            + CGFloat(trayColumns) * m.trayCellGap
-            + CGFloat(dividerCount) * m.dividerExtent
-
+        // Every element is a full tile, so length is linear in the icon size:
+        // L(s) = tiles * (s + gap) + padding + dividers.
+        let constant = m.endPadding * 2 + CGFloat(tileCount) * m.tileGap + CGFloat(dividerCount) * m.dividerExtent
         var iconSize = max(input.iconSize, m.minimumIconSize)
-        if coefficient > 0, iconSize * coefficient + constant > input.maxLength {
-            iconSize = max(m.minimumIconSize, ((input.maxLength - constant) / coefficient).rounded(.down))
+        if tileCount > 0, iconSize * CGFloat(tileCount) + constant > input.maxLength {
+            iconSize = max(m.minimumIconSize, ((input.maxLength - constant) / CGFloat(tileCount)).rounded(.down))
         }
-        let trayIconSize = (iconSize * m.trayIconRatio).rounded()
         let thickness = m.thickness(forIconSize: iconSize)
         let interiorIconCenter = m.crossPadding + iconSize / 2
-
-        func crossCoordinate(fromInterior distance: CGFloat) -> CGFloat {
-            // Distance measured from the side of the bar facing the screen interior.
-            switch input.edge {
-            case .bottom, .right: return distance
-            case .left: return thickness - distance
-            }
-        }
-
-        func point(main: CGFloat, cross: CGFloat) -> CGPoint {
-            input.edge.isVertical ? CGPoint(x: cross, y: main) : CGPoint(x: main, y: cross)
-        }
-
-        func rect(mainStart: CGFloat, mainLength: CGFloat, crossStart: CGFloat, crossLength: CGFloat) -> CGRect {
-            input.edge.isVertical
-                ? CGRect(x: crossStart, y: mainStart, width: crossLength, height: mainLength)
-                : CGRect(x: mainStart, y: crossStart, width: mainLength, height: crossLength)
-        }
+        // Distance is measured from the side of the bar facing the screen interior.
+        let iconCross: CGFloat = input.edge == .left ? thickness - interiorIconCenter : interiorIconCenter
+        let tileExtent = iconSize + m.tileGap
 
         var slots: [DockSlot] = []
         var dividers: [CGFloat] = []
         var cursor = m.endPadding
-        var placedSection = false
         var pinnedEnd = m.endPadding
 
-        let tileExtent = iconSize + m.tileGap
-        let iconCross = crossCoordinate(fromInterior: interiorIconCenter)
-
-        func placeTiles(_ kinds: [DockSlotKind], section: DockSection) {
-            for kind in kinds {
-                let center = point(main: cursor + tileExtent / 2, cross: iconCross)
-                let frame = rect(mainStart: cursor, mainLength: tileExtent, crossStart: 0, crossLength: thickness)
-                slots.append(DockSlot(kind: kind, section: section, frame: frame, iconCenter: center, iconSize: iconSize))
-                cursor += tileExtent
-            }
-        }
-
-        for section in nonEmptySections {
-            if placedSection {
+        for (index, section) in nonEmptySections.enumerated() {
+            if index > 0 {
                 dividers.append(cursor + m.dividerExtent / 2)
                 cursor += m.dividerExtent
             }
-            switch section {
-            case .pinned:
-                placeTiles(input.pinnedIDs.map { .app($0) }, section: .pinned)
-            case .running:
-                placeTiles(input.runningIDs.map { .app($0) }, section: .running)
-            case .tray:
-                let cellExtent = trayIconSize + m.trayCellGap
-                let laneOffset = trayLanes == 1 ? 0 : (trayIconSize + m.trayLaneGap) / 2
-                for (index, id) in input.trayIDs.enumerated() {
-                    let column = index / trayLanes
-                    let lane = index % trayLanes
-                    let laneCenter = interiorIconCenter + (lane == 0 ? -laneOffset : laneOffset)
-                    let crossCenter = crossCoordinate(fromInterior: trayLanes == 1 ? interiorIconCenter : laneCenter)
-                    let mainStart = cursor + CGFloat(column) * cellExtent
-                    let cellCross = trayIconSize + m.trayLaneGap
-                    let frame = rect(
-                        mainStart: mainStart,
-                        mainLength: cellExtent,
-                        crossStart: crossCenter - cellCross / 2,
-                        crossLength: cellCross
-                    )
-                    slots.append(DockSlot(
-                        kind: .tray(id),
-                        section: .tray,
-                        frame: frame,
-                        iconCenter: point(main: mainStart + cellExtent / 2, cross: crossCenter),
-                        iconSize: trayIconSize
-                    ))
-                }
-                cursor += CGFloat(trayColumns) * cellExtent
-            case .files:
-                var kinds: [DockSlotKind] = []
-                if input.showDownloads { kinds.append(.downloads) }
-                if input.showTrash { kinds.append(.trash) }
-                placeTiles(kinds, section: .files)
+            for kind in sectionTiles[section] ?? [] {
+                let center = input.edge.isVertical
+                    ? CGPoint(x: iconCross, y: cursor + tileExtent / 2)
+                    : CGPoint(x: cursor + tileExtent / 2, y: iconCross)
+                let frame = input.edge.isVertical
+                    ? CGRect(x: 0, y: cursor, width: thickness, height: tileExtent)
+                    : CGRect(x: cursor, y: 0, width: tileExtent, height: thickness)
+                slots.append(DockSlot(kind: kind, section: section, frame: frame, iconCenter: center, iconSize: iconSize))
+                cursor += tileExtent
             }
             if section == .pinned {
                 pinnedEnd = cursor
             }
-            placedSection = true
         }
-
-        let length = max(cursor + m.endPadding, m.minimumLength)
 
         return DockLayout(
             edge: input.edge,
             iconSize: iconSize,
-            trayIconSize: trayIconSize,
-            length: length,
+            length: max(cursor + m.endPadding, m.minimumLength),
             thickness: thickness,
             slots: slots,
             dividerOffsets: dividers,

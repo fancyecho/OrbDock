@@ -42,8 +42,8 @@ struct DockDragState: Equatable {
 
 enum DockPanelMetrics {
     /// Room beyond the bar (toward the screen interior) for labels, magnification and drags.
-    static let interiorAllowanceBottom: CGFloat = 110
-    static let interiorAllowanceSide: CGFloat = 250
+    static let interiorAllowanceBottom: CGFloat = 250
+    static let interiorAllowanceSide: CGFloat = 290
     static let barInsetFromScreenEnds: CGFloat = 24
     static let hiddenTravelExtra: CGFloat = 18
     static let keepZoneInterior: CGFloat = 44
@@ -53,6 +53,11 @@ enum DockPanelMetrics {
     static let removeDistance: CGFloat = 64
     static let dragStartDistance: CGFloat = 5
     static let externalPlaceholderID = "orbdock.external-drop-placeholder"
+    /// Hover time on a running app before its windows grow out of the icon.
+    static let stripDwell: TimeInterval = 0.42
+    static let stripCloseDelay: TimeInterval = 0.28
+    static let stripGap: CGFloat = 14
+    static let stripEdgeInset: CGFloat = 10
 }
 
 /// Owns the Dock panel and turns pointer input into Dock behaviour: when to show and hide,
@@ -69,14 +74,18 @@ final class DockController: ObservableObject {
     @Published private(set) var pressedSlot: DockSlotKind?
     @Published private(set) var dragState: DockDragState?
     @Published private(set) var dropTarget: DockSlotKind?
-    @Published private(set) var isDownloadsOpen: Bool = false
+    /// The stack tile (Downloads or Tray) whose panel is currently open.
+    @Published private(set) var openStack: DockSlotKind?
+    @Published private(set) var windowStrip: WindowStripState?
 
     let settings: OrbDockSettings
     let appManager: AppManager
     let files: FileStackManager
     let accessibility: AccessibilityService
     let systemDock: SystemDockManager
-    var onOpenPreferences: (() -> Void)?
+    let previews: WindowPreviewService
+    let badges: DockBadgeService
+    var onOpenPreferences: ((PreferencesTab?) -> Void)?
 
     private var panel: DockPanel!
     private var hostingView: FirstMouseHostingView<DockRootView>!
@@ -93,6 +102,10 @@ final class DockController: ObservableObject {
     private var pressOrigin: CGPoint?
     private var cancellables = Set<AnyCancellable>()
     private var screenObserver: NSObjectProtocol?
+    private var stripWindows: [AppWindowInfo] = []
+    private var stripDwellWork: DispatchWorkItem?
+    private var stripCloseWork: DispatchWorkItem?
+    private var stripToken = 0
     private let log = Logger(subsystem: "com.orbdock.app", category: "dock")
 
     private enum HoldReason: Hashable {
@@ -108,13 +121,17 @@ final class DockController: ObservableObject {
         appManager: AppManager = .shared,
         files: FileStackManager = .shared,
         accessibility: AccessibilityService = .shared,
-        systemDock: SystemDockManager = .shared
+        systemDock: SystemDockManager = .shared,
+        previews: WindowPreviewService = .shared,
+        badges: DockBadgeService = .shared
     ) {
         self.settings = settings
         self.appManager = appManager
         self.files = files
         self.accessibility = accessibility
         self.systemDock = systemDock
+        self.previews = previews
+        self.badges = badges
         self.engine = DockVisibilityEngine(config: .init(
             policy: settings.visibilityPolicy,
             linger: settings.lingerDuration.seconds
@@ -252,6 +269,7 @@ final class DockController: ObservableObject {
         let newBar = barFrame(for: newLayout, in: panelSize)
         if newLayout != layout { layout = newLayout }
         if newBar != barFrame { barFrame = newBar }
+        reanchorStrip()
     }
 
     private var maxBarLength: CGFloat {
@@ -352,9 +370,14 @@ final class DockController: ObservableObject {
     }
 
     private func keepZoneDistance(_ point: CGPoint) -> CGFloat {
-        let zone = keepZone
-        let dx = max(zone.minX - point.x, 0, point.x - zone.maxX)
-        let dy = max(zone.minY - point.y, 0, point.y - zone.maxY)
+        let barDistance = Self.distance(from: point, to: keepZone)
+        guard let strip = stripKeepRect else { return barDistance }
+        return min(barDistance, Self.distance(from: point, to: strip))
+    }
+
+    private static func distance(from point: CGPoint, to rect: CGRect) -> CGFloat {
+        let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
+        let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
         return hypot(dx, dy)
     }
 
@@ -430,7 +453,24 @@ final class DockController: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.closePopover()
+                self?.closeStrip(animated: false)
                 self?.pushDetector.reset()
+            }
+            .store(in: &cancellables)
+
+        settings.$showWindowPreviews
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] enabled in
+                if !enabled { self?.closeStrip(animated: true) }
+            }
+            .store(in: &cancellables)
+
+        settings.$showBadges
+            .receive(on: RunLoop.main)
+            .sink { [weak self] enabled in
+                guard let self else { return }
+                if enabled && self.isShown { self.badges.start() } else if !enabled { self.badges.stop() }
             }
             .store(in: &cancellables)
 
@@ -472,7 +512,7 @@ final class DockController: ObservableObject {
 
         popover.onClose = { [weak self] in
             guard let self else { return }
-            self.isDownloadsOpen = false
+            self.openStack = nil
             self.release(.popover)
         }
     }
@@ -549,9 +589,11 @@ final class DockController: ObservableObject {
         }
         let isMouseSessionActive = pressedSlot != nil || dragState != nil
         let inside = interactiveRect.contains(point)
+        let insideStrip = stripRectOnScreen?.contains(point) ?? false
         if !isMouseSessionActive {
-            setPanelInteractive(inside)
+            setPanelInteractive(inside || insideStrip)
         }
+        updateStripPointer(at: point, isOverBar: inside)
         guard inside, dragState == nil, !holdReasons.contains(.contextMenu) else {
             setHover(nil, mainOffset: nil)
             return
@@ -571,6 +613,7 @@ final class DockController: ObservableObject {
             withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
                 hoveredSlot = slot
             }
+            hoverChangedForStrip(slot)
         }
         if pointerMainOffset != mainOffset {
             pointerMainOffset = mainOffset
@@ -606,10 +649,13 @@ final class DockController: ObservableObject {
         log.debug("Dock \(shown ? "shown" : "hidden")")
         if shown {
             files.activate()
+            if settings.showBadges { badges.start() }
             panel.orderFrontRegardless()
             HapticsManager.shared.expand()
         } else {
             closePopover()
+            closeStrip(animated: false)
+            badges.stop()
             setHover(nil, mainOffset: nil)
             setPanelInteractive(false)
         }
@@ -707,9 +753,10 @@ final class DockController: ObservableObject {
             showContextMenu(for: slot?.kind, event: event, in: view)
             return
         }
-        if popover.isShown && slot?.kind != .downloads {
+        if popover.isShown && slot?.kind != openStack {
             closePopover()
         }
+        closeStrip(animated: true)
         pressOrigin = NSEvent.mouseLocation
         hold(.pressed)
         withAnimation(.easeOut(duration: 0.08)) {
@@ -725,6 +772,7 @@ final class DockController: ObservableObject {
                   let id = pressed.appID,
                   let item = appManager.item(withID: id) else { return }
             hold(.drag)
+            closeStrip(animated: false)
             setHover(nil, mainOffset: nil)
             dragState = DockDragState(
                 source: .dockItem(id: id, wasPinned: item.isPinned),
@@ -759,12 +807,12 @@ final class DockController: ObservableObject {
 
     private func performClick(on kind: DockSlotKind, modifiers: NSEvent.ModifierFlags) {
         switch kind {
-        case .app(let id), .tray(let id):
+        case .app(let id):
             guard let item = appManager.item(withID: id) else { return }
             HapticsManager.shared.confirm()
             appManager.activateOrLaunch(item, modifiers: modifiers)
-        case .downloads:
-            toggleDownloads()
+        case .trayStack, .downloads:
+            toggleStack(kind)
         case .trash:
             HapticsManager.shared.confirm()
             files.openTrash()
@@ -928,17 +976,363 @@ final class DockController: ObservableObject {
         }
     }
 
-    // MARK: - Downloads Stack
+    // MARK: - Window Strip
 
-    func toggleDownloads() {
-        if popover.isShown {
-            closePopover()
+    private var stripMaxLength: CGFloat {
+        let inset = DockPanelMetrics.stripEdgeInset * 2
+        return layout.isVertical ? panelSize.height - inset : panelSize.width - inset
+    }
+
+    /// Strip frame in screen coordinates, while it is open.
+    private var stripRectOnScreen: CGRect? {
+        guard let strip = windowStrip, strip.phase == .open else { return nil }
+        return panelRectToScreen(strip.frame)
+    }
+
+    /// The strip plus the corridor between it and the bar: moving through it keeps the strip open.
+    private var stripKeepRect: CGRect? {
+        guard let strip = stripRectOnScreen else { return nil }
+        let glass = glassRectOnScreen()
+        let corridor: CGRect
+        switch settings.dockEdge {
+        case .bottom:
+            corridor = CGRect(x: strip.minX, y: glass.maxY - 4, width: strip.width, height: max(0, strip.minY - glass.maxY) + 8)
+        case .left:
+            corridor = CGRect(x: glass.maxX - 4, y: strip.minY, width: max(0, strip.minX - glass.maxX) + 8, height: strip.height)
+        case .right:
+            corridor = CGRect(x: strip.maxX - 4, y: strip.minY, width: max(0, glass.minX - strip.maxX) + 8, height: strip.height)
+        }
+        return strip.union(corridor).insetBy(dx: -10, dy: -10)
+    }
+
+    private func panelRectToScreen(_ rect: CGRect) -> CGRect {
+        let frame = panel.frame
+        return CGRect(x: frame.minX + rect.minX, y: frame.maxY - rect.maxY, width: rect.width, height: rect.height)
+    }
+
+    private func stripLocal(_ screenPoint: CGPoint, in rect: CGRect) -> CGPoint {
+        CGPoint(x: screenPoint.x - rect.minX, y: rect.maxY - screenPoint.y)
+    }
+
+    /// Where the strip sits (beyond the hovered icon) and the droplet it grows from (on the bar).
+    private func stripFrames(for size: CGSize, anchor slot: DockSlot) -> (frame: CGRect, bud: CGRect) {
+        let bar = barFrame
+        let gap = DockPanelMetrics.stripGap + interiorLift
+        let inset = DockPanelMetrics.stripEdgeInset
+        switch layout.edge {
+        case .bottom:
+            let centerX = bar.minX + slot.iconCenter.x
+            let x = min(max(centerX - size.width / 2, inset), panelSize.width - size.width - inset)
+            let frame = CGRect(x: x, y: bar.minY - gap - size.height, width: size.width, height: size.height)
+            return (frame, CGRect(x: centerX - 16, y: bar.minY - 7, width: 32, height: 12))
+        case .left:
+            let centerY = bar.minY + slot.iconCenter.y
+            let y = min(max(centerY - size.height / 2, inset), panelSize.height - size.height - inset)
+            let frame = CGRect(x: bar.maxX + gap, y: y, width: size.width, height: size.height)
+            return (frame, CGRect(x: bar.maxX - 5, y: centerY - 16, width: 12, height: 32))
+        case .right:
+            let centerY = bar.minY + slot.iconCenter.y
+            let y = min(max(centerY - size.height / 2, inset), panelSize.height - size.height - inset)
+            let frame = CGRect(x: bar.minX - gap - size.width, y: y, width: size.width, height: size.height)
+            return (frame, CGRect(x: bar.minX - 7, y: centerY - 16, width: 12, height: 32))
+        }
+    }
+
+    private func reanchorStrip() {
+        guard var strip = windowStrip else { return }
+        guard let slot = layout.slot(for: .app(strip.appID)) else {
+            closeStrip(animated: false)
             return
         }
-        guard let slot = layout.slot(for: .downloads) else { return }
-        files.refreshDownloads()
+        let frames = stripFrames(for: strip.layout.size, anchor: slot)
+        guard frames.frame != strip.frame || frames.bud != strip.budFrame else { return }
+        strip.frame = frames.frame
+        strip.budFrame = frames.bud
+        windowStrip = strip
+    }
+
+    /// Hovering a running app starts the dwell; once a strip is open, moving to another
+    /// running app switches immediately and the glass morphs across.
+    private func hoverChangedForStrip(_ slot: DockSlotKind?) {
+        stripDwellWork?.cancel()
+        stripDwellWork = nil
+        guard settings.showWindowPreviews, dragState == nil,
+              case .app(let id)? = slot,
+              let item = appManager.item(withID: id),
+              item.isRunning, !item.isBackgroundOnly else { return }
+        if let strip = windowStrip, strip.appID == id, strip.phase == .open {
+            cancelStripClose()
+            return
+        }
+        if windowStrip != nil {
+            openStrip(forAppID: id)
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.hoveredSlot == .app(id) else { return }
+            self.openStrip(forAppID: id)
+        }
+        stripDwellWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + DockPanelMetrics.stripDwell, execute: work)
+    }
+
+    private func openStrip(forAppID id: String) {
+        guard isShown, dragState == nil, !holdReasons.contains(.contextMenu),
+              let item = appManager.item(withID: id), let pid = item.pid else { return }
+        stripToken += 1
+        let token = stripToken
+        previews.loadWindows(pid: pid, appName: item.name) { [weak self] snapshot in
+            guard let self, token == self.stripToken, self.isShown else { return }
+            self.presentStrip(appID: id, appName: item.name, pid: pid, snapshot: snapshot)
+        }
+    }
+
+    private func presentStrip(appID: String, appName: String, pid: pid_t, snapshot: WindowPreviewService.Snapshot) {
+        guard !snapshot.cards.isEmpty, let slot = layout.slot(for: .app(appID)) else {
+            if windowStrip?.appID == appID { closeStrip(animated: true) }
+            return
+        }
+        stripWindows = snapshot.axWindows
+        let stripLayout = WindowStripLayout.make(
+            aspectRatios: snapshot.cards.map(\.aspectRatio),
+            vertical: layout.isVertical,
+            maxLength: stripMaxLength
+        )
+        let frames = stripFrames(for: stripLayout.size, anchor: slot)
+        var state = WindowStripState(
+            appID: appID,
+            appName: appName,
+            pid: pid,
+            cards: Array(snapshot.cards.prefix(stripLayout.cards.count)),
+            layout: stripLayout,
+            frame: frames.frame,
+            budFrame: frames.bud,
+            phase: .open,
+            hoveredCard: nil,
+            isHoveringClose: false
+        )
+        cancelStripClose()
+
+        if let existing = windowStrip, existing.phase == .open {
+            if existing.appID == appID {
+                state.hoveredCard = existing.hoveredCard.flatMap { $0 < state.cards.count ? $0 : nil }
+            }
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
+                windowStrip = state
+            }
+            return
+        }
+
+        // Start as a droplet on the bar, then let the glass grow into the strip.
+        state.phase = .bud
+        windowStrip = state
+        DispatchQueue.main.async { [weak self] in
+            guard let self, var current = self.windowStrip, current.appID == appID, current.phase == .bud else { return }
+            current.phase = .open
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
+                self.windowStrip = current
+            }
+        }
+    }
+
+    func closeStrip(animated: Bool) {
+        stripToken += 1
+        stripDwellWork?.cancel()
+        stripDwellWork = nil
+        cancelStripClose()
+        previews.cancelLoading()
+        guard var strip = windowStrip else { return }
+        guard animated, strip.phase == .open else {
+            windowStrip = nil
+            stripWindows = []
+            return
+        }
+        strip.phase = .bud
+        strip.hoveredCard = nil
+        withAnimation(.easeIn(duration: 0.18)) {
+            windowStrip = strip
+        }
+        let appID = strip.appID
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            guard let self, let current = self.windowStrip, current.appID == appID, current.phase == .bud else { return }
+            withAnimation(.easeOut(duration: 0.12)) {
+                self.windowStrip = nil
+            }
+            self.stripWindows = []
+        }
+    }
+
+    private func scheduleStripClose() {
+        guard stripCloseWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.stripCloseWork = nil
+            self?.closeStrip(animated: true)
+        }
+        stripCloseWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + DockPanelMetrics.stripCloseDelay, execute: work)
+    }
+
+    private func cancelStripClose() {
+        stripCloseWork?.cancel()
+        stripCloseWork = nil
+    }
+
+    /// Card hover inside the strip, and whether the pointer still belongs to it.
+    private func updateStripPointer(at point: CGPoint, isOverBar: Bool) {
+        guard var strip = windowStrip, strip.phase == .open, let rect = stripRectOnScreen else { return }
+
+        let local = stripLocal(point, in: rect)
+        let index = rect.contains(point) ? strip.layout.cardIndex(at: local) : nil
+        let onClose = index.map { strip.layout.isCloseButton(at: local, card: $0) } ?? false
+        if strip.hoveredCard != index || strip.isHoveringClose != onClose {
+            if index != nil && index != strip.hoveredCard { HapticsManager.shared.hoverTick() }
+            strip.hoveredCard = index
+            strip.isHoveringClose = onClose
+            withAnimation(.spring(response: 0.2, dampingFraction: 0.85)) {
+                windowStrip = strip
+            }
+        }
+
+        // Over the strip, the corridor, or any running app (which switches the strip): stay.
+        let overRunningApp = isOverBar && isOverRunningWindowApp(point)
+        if overRunningApp || (stripKeepRect?.contains(point) ?? false) {
+            cancelStripClose()
+        } else {
+            scheduleStripClose()
+        }
+    }
+
+    private func isOverRunningWindowApp(_ point: CGPoint) -> Bool {
+        guard case .app(let id)? = slot(atScreenPoint: point)?.kind,
+              let item = appManager.item(withID: id) else { return false }
+        return item.isRunning && !item.isBackgroundOnly
+    }
+
+    private func stripWindow(for card: WindowCardModel) -> AppWindowInfo? {
+        guard let index = card.axIndex, stripWindows.indices.contains(index) else { return nil }
+        return stripWindows[index]
+    }
+
+    private func stripCard(at screenPoint: CGPoint) -> (index: Int, onClose: Bool)? {
+        guard let strip = windowStrip, strip.phase == .open, let rect = stripRectOnScreen else { return nil }
+        let local = stripLocal(screenPoint, in: rect)
+        guard let index = strip.layout.cardIndex(at: local), strip.cards.indices.contains(index) else { return nil }
+        return (index, strip.layout.isCloseButton(at: local, card: index))
+    }
+
+    func stripMouseUp(event: NSEvent) {
+        guard let strip = windowStrip, let hit = stripCard(at: NSEvent.mouseLocation) else { return }
+        let card = strip.cards[hit.index]
+        if hit.onClose, stripWindow(for: card) != nil {
+            closeWindow(card, of: strip)
+        } else {
+            focusWindow(card, of: strip)
+        }
+    }
+
+    func stripRightMouseDown(event: NSEvent, in view: NSView) {
+        guard let strip = windowStrip, let hit = stripCard(at: NSEvent.mouseLocation) else { return }
+        let card = strip.cards[hit.index]
+        let menu = NSMenu(title: card.title)
+        menu.addItem(ClosureMenuItem(title: "切换到此窗口") { [weak self] in self?.focusWindow(card, of: strip) })
+        if let window = stripWindow(for: card) {
+            let minimized = card.location == .minimized
+            menu.addItem(ClosureMenuItem(title: minimized ? "取消最小化" : "最小化") { [weak self] in
+                self?.accessibility.setMinimized(window, !minimized)
+                self?.refreshStrip(appID: strip.appID, after: 0.35)
+            })
+            menu.addItem(.separator())
+            menu.addItem(ClosureMenuItem(title: "关闭窗口") { [weak self] in self?.closeWindow(card, of: strip) })
+        }
+        hold(.contextMenu)
+        NSMenu.popUpContextMenu(menu, with: event, for: view)
+        release(.contextMenu)
+    }
+
+    private func focusWindow(_ card: WindowCardModel, of strip: WindowStripState) {
+        HapticsManager.shared.confirm()
+        if let window = stripWindow(for: card) {
+            accessibility.focus(window, pid: strip.pid)
+        } else if !accessibility.activate(pid: strip.pid), let item = appManager.item(withID: strip.appID) {
+            appManager.activateOrLaunch(item)
+        }
+        closeStrip(animated: true)
+    }
+
+    private func closeWindow(_ card: WindowCardModel, of strip: WindowStripState) {
+        guard let window = stripWindow(for: card) else { return }
+        accessibility.close(window)
+        HapticsManager.shared.snap()
+        refreshStrip(appID: strip.appID, after: 0.35)
+    }
+
+    private func refreshStrip(appID: String, after delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.windowStrip?.appID == appID else { return }
+            self.openStrip(forAppID: appID)
+        }
+    }
+
+    // MARK: - Downloads Stack
+
+    /// Opens (or closes) the panel of a stack tile. Opening one stack closes the other.
+    func toggleStack(_ kind: DockSlotKind) {
+        closeStrip(animated: false)
+        let wasOpen = openStack
+        if popover.isShown {
+            closePopover()
+        }
+        guard wasOpen != kind, let slot = layout.slot(for: kind) else { return }
+        HapticsManager.shared.confirm()
         hold(.popover)
-        isDownloadsOpen = true
+        openStack = kind
+        switch kind {
+        case .downloads:
+            showDownloadsPanel(anchor: slot)
+        case .trayStack:
+            showTrayPanel(anchor: slot)
+        case .app, .trash:
+            break
+        }
+    }
+
+    private func showTrayPanel(anchor slot: DockSlot) {
+        let content = TrayStackView(
+            appManager: appManager,
+            theme: settings.appearanceTheme,
+            onOpenMenu: { [weak self] item in
+                self?.closePopover()
+                HapticsManager.shared.confirm()
+                self?.appManager.activateOrLaunch(item)
+            },
+            onShowApp: { [weak self] item in
+                self?.closePopover()
+                self?.appManager.reopenApp(item)
+            },
+            onPin: { [weak self] item in
+                self?.appManager.pin(item, at: nil)
+            },
+            onHide: { [weak self] item in
+                self?.appManager.hideFromTray(item)
+            },
+            onQuit: { [weak self] item in
+                self?.appManager.quitApp(item, force: false)
+            },
+            onManage: { [weak self] in
+                self?.openPreferences(tab: .content)
+            }
+        )
+        popover.show(
+            content: content,
+            size: TrayStackView.preferredSize(itemCount: appManager.trayItems.count),
+            anchor: screenRect(of: slot),
+            edge: settings.dockEdge,
+            screen: currentScreen
+        )
+    }
+
+    private func showDownloadsPanel(anchor slot: DockSlot) {
+        files.refreshDownloads()
         let content = DownloadsStackView(
             files: files,
             theme: settings.appearanceTheme,
@@ -972,18 +1366,47 @@ final class DockController: ObservableObject {
         popover.close()
     }
 
+    // MARK: - Trash
+
+    /// Emptying the Trash is irreversible, so it always goes through an explicit confirmation.
+    func confirmEmptyTrash() {
+        let alert = NSAlert()
+        alert.messageText = "要清倒废纸篓吗？"
+        alert.informativeText = "废纸篓中的所有项目都会被永久抹掉，此操作无法撤销。"
+        alert.alertStyle = .warning
+        let confirm = alert.addButton(withTitle: "清倒废纸篓")
+        confirm.hasDestructiveAction = true
+        alert.addButton(withTitle: "取消")
+        NSApp.activate()
+        alert.window.level = .modalPanel
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        files.emptyTrash { succeeded in
+            guard !succeeded else {
+                HapticsManager.shared.confirm()
+                return
+            }
+            let failure = NSAlert()
+            failure.messageText = "没能清倒废纸篓"
+            failure.informativeText = "请在「系统设置 → 隐私与安全性 → 自动化」中允许 OrbDock 控制“访达”，然后再试一次。"
+            failure.alertStyle = .informational
+            failure.window.level = .modalPanel
+            failure.runModal()
+        }
+    }
+
     // MARK: - Context Menus
 
     private func showContextMenu(for kind: DockSlotKind?, event: NSEvent, in view: NSView) {
         closePopover()
+        closeStrip(animated: false)
         let menu: NSMenu
         switch kind {
         case .app(let id)?:
             guard let item = appManager.item(withID: id) else { return }
             menu = DockMenus.appMenu(for: item, controller: self)
-        case .tray(let id)?:
-            guard let item = appManager.item(withID: id) else { return }
-            menu = DockMenus.trayMenu(for: item, controller: self)
+        case .trayStack?:
+            menu = DockMenus.trayStackMenu(controller: self)
         case .downloads?:
             menu = DockMenus.downloadsMenu(controller: self)
         case .trash?:
@@ -997,9 +1420,9 @@ final class DockController: ObservableObject {
         release(.contextMenu)
     }
 
-    func openPreferences() {
+    func openPreferences(tab: PreferencesTab? = nil) {
         closePopover()
-        onOpenPreferences?()
+        onOpenPreferences?(tab)
     }
 }
 

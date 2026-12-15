@@ -532,6 +532,11 @@ final class AppManager: ObservableObject {
         }
     }
 
+    /// Activates the app itself (e.g. a menu-bar app's settings window) instead of its menu.
+    func reopenApp(_ item: DockItem) {
+        reopen(item)
+    }
+
     private func reopen(_ item: DockItem) {
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
