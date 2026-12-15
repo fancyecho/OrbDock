@@ -126,21 +126,21 @@ final class DockVisibilityEngineTests: XCTestCase {
         XCTAssertTrue(e.isShown)
     }
 
-    func testMovingFarAwayHidesQuickly() {
+    func testMovingFarAwayStillGetsTheFullGracePeriod() {
         let e = engine(linger: 1.6)
         _ = e.reveal(at: 0)
         _ = e.pointerMoved(distance: 0, at: 0.1)
-        _ = e.pointerMoved(distance: 400, at: 1.0)
-        XCTAssertEqual(e.hideDeadline ?? 0, 1.12, accuracy: 0.0001)
+        _ = e.pointerMoved(distance: 900, at: 1.0)
+        XCTAssertEqual(e.hideDeadline ?? 0, 2.6, accuracy: 0.0001)
     }
 
-    func testAFastFlingAwayHidesQuickly() {
-        let e = engine(linger: 1.6)
+    func testTheGracePeriodRunsFromTheMomentThePointerLeft() {
+        let e = engine(linger: 0.8)
         _ = e.reveal(at: 0)
         _ = e.pointerMoved(distance: 0, at: 0.1)
         _ = e.pointerMoved(distance: 10, at: 1.0)
-        _ = e.pointerMoved(distance: 50, at: 1.02) // 2000 pt/s
-        XCTAssertEqual(e.hideDeadline ?? 0, 1.14, accuracy: 0.0001)
+        _ = e.pointerMoved(distance: 60, at: 1.5)
+        XCTAssertEqual(e.hideDeadline ?? 0, 1.8, accuracy: 0.0001, "wandering further does not extend it")
     }
 
     func testClickingElsewhereHidesImmediately() {

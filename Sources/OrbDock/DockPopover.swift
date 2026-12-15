@@ -118,9 +118,115 @@ private struct PopoverContainer<Content: View>: View {
     }
 }
 
-// MARK: - Downloads Stack
+// MARK: - Shared Grid
 
-struct DownloadsStackView: View {
+/// A grid of stack items with one highlight that glides to the hovered cell.
+///
+/// Hover is tracked once for the whole grid (not per cell), so moving across items only moves a
+/// single shape — no per-cell state, no re-rendering every icon — which keeps it locked to the
+/// pointer even on top of Liquid Glass.
+struct StackGrid<Item: Identifiable, Cell: View, Menu: View>: View {
+    let items: [Item]
+    let columns: Int
+    let cellSize: CGSize
+    let onActivate: (Item) -> Void
+    @ViewBuilder let cell: (Item, Bool) -> Cell
+    @ViewBuilder let menu: (Item) -> Menu
+
+    @State private var hoveredID: Item.ID?
+
+    static func contentSize(itemCount: Int, columns: Int, cellSize: CGSize) -> CGSize {
+        let rows = max(1, Int(ceil(Double(max(itemCount, 1)) / Double(max(columns, 1)))))
+        return CGSize(width: CGFloat(columns) * cellSize.width, height: CGFloat(rows) * cellSize.height)
+    }
+
+    var body: some View {
+        let size = Self.contentSize(itemCount: items.count, columns: columns, cellSize: cellSize)
+        ZStack(alignment: .topLeading) {
+            if let hoveredID, let index = items.firstIndex(where: { $0.id == hoveredID }) {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color.primary.opacity(0.09))
+                    .frame(width: cellSize.width - 6, height: cellSize.height - 6)
+                    .position(center(of: index))
+                    .transition(.opacity)
+            }
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                cell(item, item.id == hoveredID)
+                    .frame(width: cellSize.width, height: cellSize.height)
+                    .contentShape(Rectangle())
+                    .onTapGesture { onActivate(item) }
+                    .contextMenu { menu(item) }
+                    .position(center(of: index))
+            }
+        }
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
+        .contentShape(Rectangle())
+        .onContinuousHover { phase in
+            let newID: Item.ID?
+            switch phase {
+            case .active(let location):
+                newID = index(at: location).map { items[$0].id }
+            case .ended:
+                newID = nil
+            }
+            guard newID != hoveredID else { return }
+            let gliding = newID != nil && hoveredID != nil
+            withAnimation(gliding ? .spring(response: 0.2, dampingFraction: 0.86) : .easeOut(duration: 0.12)) {
+                hoveredID = newID
+            }
+        }
+    }
+
+    private func center(of index: Int) -> CGPoint {
+        CGPoint(
+            x: (CGFloat(index % columns) + 0.5) * cellSize.width,
+            y: (CGFloat(index / columns) + 0.5) * cellSize.height
+        )
+    }
+
+    private func index(at point: CGPoint) -> Int? {
+        guard point.x >= 0, point.y >= 0 else { return nil }
+        let column = Int(point.x / cellSize.width)
+        let row = Int(point.y / cellSize.height)
+        guard column < columns else { return nil }
+        let index = row * columns + column
+        return items.indices.contains(index) ? index : nil
+    }
+}
+
+/// Compact header action for the stack panels.
+private struct PanelHeaderButton: View {
+    let title: String?
+    let systemImage: String
+    let help: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if let title {
+                Text(title)
+                    .font(.system(size: 12, weight: .medium))
+            }
+            Image(systemName: systemImage)
+                .font(.system(size: 11, weight: .semibold))
+        }
+        .foregroundStyle(.primary)
+        .padding(.horizontal, title == nil ? 7 : 10)
+        .frame(minWidth: 26, minHeight: 26)
+        .background(Capsule().fill(Color.primary.opacity(isHovered ? 0.12 : 0.06)))
+        .contentShape(Capsule())
+        .onHover { isHovered = $0 }
+        .onTapGesture(perform: action)
+        .help(help)
+    }
+}
+
+// MARK: - Folder Stack
+
+struct FolderStackView: View {
+    let folder: FolderStack
     @ObservedObject var files: FileStackManager
     let theme: AppearanceTheme
     let onOpen: (FileEntry) -> Void
@@ -131,43 +237,56 @@ struct DownloadsStackView: View {
     static let columns = 4
     static let cellSize = CGSize(width: 94, height: 100)
     private static let headerHeight: CGFloat = 46
-    private static let gridPadding: CGFloat = 12
+    private static let padding: CGFloat = 12
 
     static func preferredSize(entryCount: Int) -> CGSize {
-        let width = CGFloat(columns) * cellSize.width + gridPadding * 2
+        let width = CGFloat(columns) * cellSize.width + padding * 2
         let rows = CGFloat(max(1, Int(ceil(Double(max(entryCount, 1)) / Double(columns)))))
         // Past three rows, show a peek of the fourth so it reads as scrollable.
         let visibleRows = min(rows, 3.45)
-        return CGSize(width: width, height: headerHeight + visibleRows * cellSize.height + gridPadding)
+        return CGSize(width: width, height: headerHeight + visibleRows * cellSize.height + padding)
     }
 
     var body: some View {
-        let size = Self.preferredSize(entryCount: files.downloads.count)
+        let entries = files.entries(for: folder.path)
+        let size = Self.preferredSize(entryCount: entries.count)
         VStack(spacing: 0) {
-            header
-            if files.downloads.isEmpty {
-                Text("“下载”文件夹是空的")
+            HStack(spacing: 8) {
+                IconImage(image: files.folderIcon(for: folder.path), size: 18)
+                Text(folder.displayName)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                PanelHeaderButton(title: "在访达中打开", systemImage: "arrow.up.forward", help: "在访达中打开“\(folder.displayName)”", action: onOpenFolder)
+            }
+            .padding(.horizontal, 16)
+            .frame(height: Self.headerHeight)
+
+            if entries.isEmpty {
+                Text("“\(folder.displayName)”是空的")
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(.primary.opacity(0.7))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
-                    LazyVGrid(
-                        columns: Array(repeating: GridItem(.fixed(Self.cellSize.width), spacing: 0), count: Self.columns),
-                        spacing: 0
-                    ) {
-                        ForEach(files.downloads) { entry in
-                            DownloadCell(
-                                entry: entry,
-                                files: files,
-                                onOpen: onOpen,
-                                onReveal: onReveal,
-                                onTrash: onTrash
-                            )
+                    StackGrid(
+                        items: entries,
+                        columns: Self.columns,
+                        cellSize: Self.cellSize,
+                        onActivate: onOpen,
+                        cell: { entry, isHovered in
+                            FileCell(entry: entry, files: files, isHovered: isHovered)
+                        },
+                        menu: { entry in
+                            Button("打开") { onOpen(entry) }
+                            Button("在访达中显示") { onReveal(entry) }
+                            Divider()
+                            Button("移到废纸篓") { onTrash(entry) }
                         }
-                    }
-                    .padding(.horizontal, Self.gridPadding)
-                    .padding(.bottom, Self.gridPadding)
+                    )
+                    .padding(.horizontal, Self.padding)
+                    .padding(.bottom, Self.padding)
                 }
             }
         }
@@ -175,104 +294,41 @@ struct DownloadsStackView: View {
         .orbGlass(theme: theme, in: RoundedRectangle(cornerRadius: 24, style: .continuous), fallbackCornerRadius: 24)
         .applyOrbColorScheme(theme)
     }
-
-    private var header: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "arrow.down.circle.fill")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(.primary)
-            Text("下载")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.primary)
-            Spacer()
-            HoverButton(title: "在访达中打开", systemImage: "arrow.up.forward.app", action: onOpenFolder)
-        }
-        .padding(.horizontal, 18)
-        .frame(height: Self.headerHeight)
-    }
 }
 
-private struct DownloadCell: View {
+private struct FileCell: View {
     let entry: FileEntry
     @ObservedObject var files: FileStackManager
-    let onOpen: (FileEntry) -> Void
-    let onReveal: (FileEntry) -> Void
-    let onTrash: (FileEntry) -> Void
-
-    @State private var isHovered = false
+    let isHovered: Bool
 
     var body: some View {
         VStack(spacing: 6) {
-            Image(nsImage: files.preview(for: entry, pointSize: 56))
-                .resizable()
-                .interpolation(.high)
-                .aspectRatio(contentMode: .fit)
-                .frame(width: 56, height: 56)
+            IconImage(image: files.preview(for: entry, pointSize: 56), size: 56)
                 .shadow(color: .black.opacity(0.12), radius: 3, y: 1.5)
-                .scaleEffect(isHovered ? 1.06 : 1)
-
             Text(entry.name)
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: 11, weight: isHovered ? .semibold : .medium))
                 .foregroundStyle(.primary)
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
                 .truncationMode(.middle)
-                .frame(width: DownloadsStackView.cellSize.width - 12, height: 28, alignment: .top)
+                .frame(width: FolderStackView.cellSize.width - 12, height: 28, alignment: .top)
         }
-        .frame(width: DownloadsStackView.cellSize.width - 4, height: DownloadsStackView.cellSize.height - 4)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color.primary.opacity(isHovered ? 0.08 : 0))
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.12)) { isHovered = hovering }
-        }
-        .onTapGesture { onOpen(entry) }
         .onDrag {
             NSItemProvider(contentsOf: entry.url) ?? NSItemProvider()
-        }
-        .contextMenu {
-            Button("打开") { onOpen(entry) }
-            Button("在访达中显示") { onReveal(entry) }
-            Divider()
-            Button("移到废纸篓") { onTrash(entry) }
         }
         .help(entry.name)
     }
 }
 
-private struct HoverButton: View {
-    let title: String
-    let systemImage: String
-    let action: () -> Void
-
-    @State private var isHovered = false
-
-    var body: some View {
-        HStack(spacing: 4) {
-            Text(title)
-                .font(.system(size: 12, weight: .medium))
-            Image(systemName: systemImage)
-                .font(.system(size: 10.5, weight: .semibold))
-        }
-        .foregroundStyle(.primary)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(Capsule().fill(Color.primary.opacity(isHovered ? 0.1 : 0.05)))
-        .contentShape(Capsule())
-        .onHover { hovering in isHovered = hovering }
-        .onTapGesture(perform: action)
-    }
-}
-
 // MARK: - Tray Panel
 
-/// Every running menu-bar / background app, with its full name. Clicking one opens its
-/// menu-bar menu; frequently used ones can be pinned to the Dock for one-click access.
+/// Every running menu-bar / background app with its name. Clicking one opens its menu-bar
+/// menu; frequently used ones can be pinned to the Dock for one-click access.
 struct TrayStackView: View {
     @ObservedObject var appManager: AppManager
     let theme: AppearanceTheme
+    /// The usage hint retires after the first few openings.
+    let showsHint: Bool
     let onOpenMenu: (DockItem) -> Void
     let onShowApp: (DockItem) -> Void
     let onPin: (DockItem) -> Void
@@ -281,42 +337,46 @@ struct TrayStackView: View {
     let onManage: () -> Void
 
     static let maxColumns = 4
-    static let cellSize = CGSize(width: 88, height: 92)
-    private static let headerHeight: CGFloat = 46
-    private static let footerHeight: CGFloat = 34
-    private static let gridPadding: CGFloat = 12
-    private static let minimumWidth: CGFloat = 280
+    static let cellSize = CGSize(width: 84, height: 80)
+    private static let headerHeight: CGFloat = 44
+    private static let hintHeight: CGFloat = 28
+    private static let padding: CGFloat = 12
+    private static let minimumWidth: CGFloat = 240
 
     static func columnCount(for itemCount: Int) -> Int {
         min(max(itemCount, 1), maxColumns)
     }
 
-    static func preferredSize(itemCount: Int) -> CGSize {
+    static func preferredSize(itemCount: Int, showsHint: Bool) -> CGSize {
         let columns = columnCount(for: itemCount)
-        let width = max(CGFloat(columns) * cellSize.width + gridPadding * 2, minimumWidth)
+        let width = max(CGFloat(columns) * cellSize.width + padding * 2, minimumWidth)
         let rows = CGFloat(max(1, Int(ceil(Double(max(itemCount, 1)) / Double(maxColumns)))))
         let visibleRows = min(rows, 3.45)
-        return CGSize(width: width, height: headerHeight + visibleRows * cellSize.height + footerHeight)
+        return CGSize(
+            width: width,
+            height: headerHeight + visibleRows * cellSize.height + padding + (showsHint ? hintHeight : 0)
+        )
     }
 
     var body: some View {
         let items = appManager.trayItems
-        let size = Self.preferredSize(itemCount: items.count)
-        let columns = Self.columnCount(for: items.count)
+        let size = Self.preferredSize(itemCount: items.count, showsHint: showsHint)
 
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Image(systemName: "menubar.rectangle")
-                    .font(.system(size: 15, weight: .semibold))
                 Text("菜单栏应用")
                     .font(.system(size: 14, weight: .semibold))
                 Text("\(items.count)")
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.primary.opacity(0.5))
-                Spacer()
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .padding(.horizontal, 7)
+                    .frame(height: 18)
+                    .background(Capsule().fill(Color.primary.opacity(0.1)))
+                Spacer(minLength: 8)
+                PanelHeaderButton(title: nil, systemImage: "slider.horizontal.3", help: "管理托盘中显示的应用", action: onManage)
             }
             .foregroundStyle(.primary)
-            .padding(.horizontal, 18)
+            .padding(.horizontal, 16)
             .frame(height: Self.headerHeight)
 
             if items.isEmpty {
@@ -326,37 +386,40 @@ struct TrayStackView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
-                    LazyVGrid(
-                        columns: Array(repeating: GridItem(.fixed(Self.cellSize.width), spacing: 0), count: columns),
-                        spacing: 0
-                    ) {
-                        ForEach(items) { item in
-                            TrayCell(
-                                item: item,
-                                onOpenMenu: onOpenMenu,
-                                onShowApp: onShowApp,
-                                onPin: onPin,
-                                onHide: onHide,
-                                onQuit: onQuit
-                            )
+                    StackGrid(
+                        items: items,
+                        columns: Self.columnCount(for: items.count),
+                        cellSize: Self.cellSize,
+                        onActivate: onOpenMenu,
+                        cell: { item, isHovered in
+                            TrayCell(item: item, isHovered: isHovered)
+                        },
+                        menu: { item in
+                            Button("打开菜单栏菜单") { onOpenMenu(item) }
+                            Button("显示“\(item.name)”") { onShowApp(item) }
+                            Divider()
+                            Button("固定到 Dock") { onPin(item) }
+                            Button("不在托盘中显示") { onHide(item) }
+                            Divider()
+                            Button("退出“\(item.name)”") { onQuit(item) }
                         }
-                    }
-                    .padding(.horizontal, Self.gridPadding)
+                    )
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, Self.padding)
                 }
             }
 
-            HStack {
-                Text("点按打开它的菜单栏菜单 · 常用的可以固定到 Dock")
+            if showsHint {
+                Text("点按打开菜单栏菜单 · 右键查看更多 · 常用的可以固定到 Dock")
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.primary.opacity(0.55))
+                    .foregroundStyle(.primary.opacity(0.5))
                     .lineLimit(1)
-                Spacer(minLength: 8)
-                HoverButton(title: "管理", systemImage: "slider.horizontal.3", action: onManage)
+                    .minimumScaleFactor(0.85)
+                    .frame(height: Self.hintHeight)
+                    .padding(.horizontal, 14)
             }
-            .padding(.horizontal, 16)
-            .frame(height: Self.footerHeight)
-            .padding(.bottom, 4)
         }
+        .padding(.bottom, Self.padding / 2)
         .frame(width: size.width, height: size.height)
         .orbGlass(theme: theme, in: RoundedRectangle(cornerRadius: 24, style: .continuous), fallbackCornerRadius: 24)
         .applyOrbColorScheme(theme)
@@ -365,44 +428,18 @@ struct TrayStackView: View {
 
 private struct TrayCell: View {
     let item: DockItem
-    let onOpenMenu: (DockItem) -> Void
-    let onShowApp: (DockItem) -> Void
-    let onPin: (DockItem) -> Void
-    let onHide: (DockItem) -> Void
-    let onQuit: (DockItem) -> Void
-
-    @State private var isHovered = false
+    let isHovered: Bool
 
     var body: some View {
-        VStack(spacing: 6) {
-            IconImage(image: item.icon, size: 42)
-                .shadow(color: .black.opacity(0.12), radius: 3, y: 1.5)
-                .scaleEffect(isHovered ? 1.08 : 1)
+        VStack(spacing: 7) {
+            IconImage(image: item.icon, size: 40)
+                .shadow(color: .black.opacity(0.14), radius: 3, y: 1.5)
             Text(item.name)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.primary)
-                .lineLimit(2)
-                .multilineTextAlignment(.center)
-                .frame(width: TrayStackView.cellSize.width - 12, height: 28, alignment: .top)
-        }
-        .frame(width: TrayStackView.cellSize.width - 4, height: TrayStackView.cellSize.height - 4)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color.primary.opacity(isHovered ? 0.08 : 0))
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.12)) { isHovered = hovering }
-        }
-        .onTapGesture { onOpenMenu(item) }
-        .contextMenu {
-            Button("打开菜单栏菜单") { onOpenMenu(item) }
-            Button("显示“\(item.name)”") { onShowApp(item) }
-            Divider()
-            Button("固定到 Dock") { onPin(item) }
-            Button("不在托盘中显示") { onHide(item) }
-            Divider()
-            Button("退出“\(item.name)”") { onQuit(item) }
+                .font(.system(size: 11, weight: isHovered ? .semibold : .medium))
+                .foregroundStyle(.primary.opacity(isHovered ? 1 : 0.85))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(width: TrayStackView.cellSize.width - 10)
         }
         .help(item.name)
     }

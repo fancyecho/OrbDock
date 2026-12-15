@@ -131,17 +131,13 @@ enum VisibilityDecision: Equatable {
 /// Decides when the Dock shows and hides. Pure logic with injected time so every rule is testable.
 ///
 /// The Dock hides on *intent to leave* rather than on geometry: a generous keep-zone around the
-/// bar, a grace period after leaving it, an immediate hide when the user commits elsewhere
-/// (clicking another window, typing), and a fast hide only when the pointer is flung far away.
+/// bar, the user's grace period after leaving it (however fast or far the pointer goes, so there
+/// is always time to come back), and an immediate hide only when the user commits elsewhere —
+/// clicking another window or typing.
 final class DockVisibilityEngine {
     struct Config: Equatable {
         var policy: VisibilityPolicy
         var linger: TimeInterval
-        /// Pointer speed away from the Dock (pt/s) treated as a decisive exit.
-        var fastLeaveSpeed: CGFloat = 1400
-        /// Distance from the keep-zone beyond which the user has clearly moved on.
-        var farDistance: CGFloat = 260
-        var decisiveLeaveDelay: TimeInterval = 0.12
         /// Delay before smart-hide yields to a window that moved over the Dock.
         var obstructionDelay: TimeInterval = 0.3
     }
@@ -157,7 +153,6 @@ final class DockVisibilityEngine {
     private(set) var isHeld: Bool = false
 
     private var hasEnteredSinceReveal = false
-    private var lastDistance: (time: TimeInterval, distance: CGFloat)?
     private var lastKnownDistance: CGFloat = .infinity
 
     init(config: Config) {
@@ -190,16 +185,12 @@ final class DockVisibilityEngine {
         isSummoned = summoned
         hasEnteredSinceReveal = false
         hideDeadline = nil
-        lastDistance = nil
         return .show
     }
 
     /// Feed the pointer's distance from the keep-zone (0 when inside it).
     func pointerMoved(distance: CGFloat, at now: TimeInterval) -> VisibilityDecision {
-        defer {
-            lastDistance = (now, distance)
-            lastKnownDistance = distance
-        }
+        defer { lastKnownDistance = distance }
         guard canAutoHide else {
             if isShown { hideDeadline = nil }
             return .none
@@ -214,16 +205,10 @@ final class DockVisibilityEngine {
             return .none
         }
 
-        var candidate = now + config.linger
-        if distance >= config.farDistance {
-            candidate = now + config.decisiveLeaveDelay
-        } else if let last = lastDistance, now > last.time, distance > last.distance {
-            let speed = (distance - last.distance) / CGFloat(now - last.time)
-            if speed >= config.fastLeaveSpeed {
-                candidate = now + config.decisiveLeaveDelay
-            }
+        // The grace period runs from the moment the pointer left; moving further does not extend it.
+        if hideDeadline == nil {
+            hideDeadline = now + config.linger
         }
-        hideDeadline = min(hideDeadline ?? .infinity, candidate)
         return .none
     }
 

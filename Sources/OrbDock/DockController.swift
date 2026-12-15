@@ -26,6 +26,8 @@ struct DockDragState: Equatable {
     enum Source: Equatable {
         case dockItem(id: String, wasPinned: Bool)
         case externalApplication(URL)
+        /// A folder dragged in from Finder, about to become a stack.
+        case externalFolder(URL)
     }
 
     let source: Source
@@ -53,6 +55,9 @@ enum DockPanelMetrics {
     static let removeDistance: CGFloat = 64
     static let dragStartDistance: CGFloat = 5
     static let externalPlaceholderID = "orbdock.external-drop-placeholder"
+    static let externalFolderPlaceholderID = "orbdock.external-folder-placeholder"
+    /// The tray panel explains itself only for the first few openings.
+    static let trayHintLimit = 3
     /// Hover time on a running app before its windows grow out of the icon.
     static let stripDwell: TimeInterval = 0.42
     static let stripCloseDelay: TimeInterval = 0.28
@@ -86,6 +91,7 @@ final class DockController: ObservableObject {
     let previews: WindowPreviewService
     let badges: DockBadgeService
     var onOpenPreferences: ((PreferencesTab?) -> Void)?
+    var onClosePreferences: (() -> Void)?
 
     private var panel: DockPanel!
     private var hostingView: FirstMouseHostingView<DockRootView>!
@@ -143,7 +149,7 @@ final class DockController: ObservableObject {
             pinnedIDs: [],
             runningIDs: [],
             trayIDs: [],
-            showDownloads: false,
+            folderIDs: [],
             showTrash: false,
             maxLength: 1000
         ))
@@ -297,6 +303,8 @@ final class DockController: ObservableObject {
                 if let index = preview.targetPinnedIndex {
                     pinned.insert(DockPanelMetrics.externalPlaceholderID, at: min(max(index, 0), pinned.count))
                 }
+            case .externalFolder:
+                break // Placed by folderIDs(preview:).
             }
         }
 
@@ -306,10 +314,26 @@ final class DockController: ObservableObject {
             pinnedIDs: pinned,
             runningIDs: running,
             trayIDs: tray,
-            showDownloads: settings.showDownloads,
+            folderIDs: folderIDs(preview: preview),
             showTrash: settings.showTrash,
             maxLength: maxBarLength
         )
+    }
+
+    /// Folder stacks that still exist on disk, plus a gap where a dragged-in folder would land.
+    private func folderIDs(preview: DockDragState?) -> [String] {
+        var folders = settings.folderStacks.filter { path in
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
+        }
+        if case .externalFolder? = preview?.source {
+            folders.append(DockPanelMetrics.externalFolderPlaceholderID)
+        }
+        return folders
+    }
+
+    private var folderStacks: [FolderStack] {
+        settings.folderStacks.map { FolderStack(path: $0, sortMode: settings.sortMode(forFolder: $0)) }
     }
 
     /// Layout without any drag preview: the stable reference for drag targeting.
@@ -437,7 +461,7 @@ final class DockController: ObservableObject {
             settings.$iconSize.dropFirst().map { _ in () }.eraseToAnyPublisher(),
             settings.$showRunningApps.dropFirst().map { _ in () }.eraseToAnyPublisher(),
             settings.$showTray.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            settings.$showDownloads.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            settings.$folderStacks.dropFirst().map { _ in () }.eraseToAnyPublisher(),
             settings.$showTrash.dropFirst().map { _ in () }.eraseToAnyPublisher(),
             appManager.$pinnedItems.dropFirst().map { _ in () }.eraseToAnyPublisher(),
             appManager.$runningOnlyItems.dropFirst().map { _ in () }.eraseToAnyPublisher(),
@@ -455,6 +479,17 @@ final class DockController: ObservableObject {
                 self?.closePopover()
                 self?.closeStrip(animated: false)
                 self?.pushDetector.reset()
+            }
+            .store(in: &cancellables)
+
+        Publishers.CombineLatest(settings.$folderStacks, settings.$folderSortModes)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _, _ in
+                guard let self else { return }
+                self.files.setFolders(self.folderStacks)
+                if let open = self.openStack?.folderPath, !self.settings.folderStacks.contains(open) {
+                    self.closePopover()
+                }
             }
             .store(in: &cancellables)
 
@@ -769,7 +804,7 @@ final class DockController: ObservableObject {
         let point = NSEvent.mouseLocation
         if dragState == nil {
             guard hypot(point.x - origin.x, point.y - origin.y) > DockPanelMetrics.dragStartDistance,
-                  let id = pressed.appID,
+                  let id = pressed.appID, !appManager.isSelf(id),
                   let item = appManager.item(withID: id) else { return }
             hold(.drag)
             closeStrip(animated: false)
@@ -808,10 +843,14 @@ final class DockController: ObservableObject {
     private func performClick(on kind: DockSlotKind, modifiers: NSEvent.ModifierFlags) {
         switch kind {
         case .app(let id):
-            guard let item = appManager.item(withID: id) else { return }
             HapticsManager.shared.confirm()
+            if appManager.isSelf(id) {
+                openPreferences()
+                return
+            }
+            guard let item = appManager.item(withID: id) else { return }
             appManager.activateOrLaunch(item, modifiers: modifiers)
-        case .trayStack, .downloads:
+        case .trayStack, .folder:
             toggleStack(kind)
         case .trash:
             HapticsManager.shared.confirm()
@@ -912,6 +951,25 @@ final class DockController: ObservableObject {
             return .copy
         }
 
+        // A single folder dropped anywhere but an app or the Trash becomes a stack, like the native Dock.
+        if urls.count == 1, let folder = urls.first, Self.isPlainFolder(folder),
+           hitKind?.appID == nil, hitKind != .trash, !settings.folderStacks.contains(folder.standardizedFileURL.path) {
+            let state = DockDragState(
+                source: .externalFolder(folder),
+                panelPoint: panelLocal(screenPoint),
+                targetPinnedIndex: nil,
+                isRemoving: false
+            )
+            if state != dragState {
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                    dragState = state
+                    dropTarget = nil
+                    recomputeLayout()
+                }
+            }
+            return .link
+        }
+
         if dragState != nil {
             withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
                 dragState = nil
@@ -921,8 +979,8 @@ final class DockController: ObservableObject {
         let target = layout.slot(at: barLocal(screenPoint))?.kind
         let operation: NSDragOperation
         switch target {
-        case .app?:
-            operation = .copy
+        case .app(let id)?:
+            operation = appManager.isSelf(id) ? [] : .copy
         case .trash?:
             operation = allowedOperations.contains(.move) ? .move : .generic
         default:
@@ -939,6 +997,11 @@ final class DockController: ObservableObject {
         defer { endExternalDrop() }
         if let state = dragState, case .externalApplication(let url) = state.source {
             appManager.pinApplication(at: url, index: state.targetPinnedIndex)
+            HapticsManager.shared.confirm()
+            return true
+        }
+        if let state = dragState, case .externalFolder(let url) = state.source {
+            addFolderStack(url)
             HapticsManager.shared.confirm()
             return true
         }
@@ -960,12 +1023,26 @@ final class DockController: ObservableObject {
     func endExternalDrop() {
         withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
             dropTarget = nil
-            if case .externalApplication? = dragState?.source {
+            switch dragState?.source {
+            case .externalApplication?, .externalFolder?:
                 dragState = nil
+            default:
+                break
             }
             recomputeLayout()
         }
         release(.externalDrop)
+    }
+
+    func addFolderStack(_ url: URL) {
+        let path = url.standardizedFileURL.path
+        guard !settings.folderStacks.contains(path) else { return }
+        settings.folderStacks.append(path)
+    }
+
+    private static func isPlainFolder(_ url: URL) -> Bool {
+        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+        return (values?.isDirectory ?? false) && !(values?.isPackage ?? false)
     }
 
     private func isAlreadyPinned(_ url: URL) -> Bool {
@@ -1057,7 +1134,7 @@ final class DockController: ObservableObject {
         stripDwellWork?.cancel()
         stripDwellWork = nil
         guard settings.showWindowPreviews, dragState == nil,
-              case .app(let id)? = slot,
+              case .app(let id)? = slot, !appManager.isSelf(id),
               let item = appManager.item(withID: id),
               item.isRunning, !item.isBackgroundOnly else { return }
         if let strip = windowStrip, strip.appID == id, strip.phase == .open {
@@ -1287,8 +1364,8 @@ final class DockController: ObservableObject {
         hold(.popover)
         openStack = kind
         switch kind {
-        case .downloads:
-            showDownloadsPanel(anchor: slot)
+        case .folder(let path):
+            showFolderPanel(path: path, anchor: slot)
         case .trayStack:
             showTrayPanel(anchor: slot)
         case .app, .trash:
@@ -1297,9 +1374,14 @@ final class DockController: ObservableObject {
     }
 
     private func showTrayPanel(anchor slot: DockSlot) {
+        let showsHint = settings.trayHintShows < DockPanelMetrics.trayHintLimit
+        if showsHint {
+            settings.trayHintShows += 1
+        }
         let content = TrayStackView(
             appManager: appManager,
             theme: settings.appearanceTheme,
+            showsHint: showsHint,
             onOpenMenu: { [weak self] item in
                 self?.closePopover()
                 HapticsManager.shared.confirm()
@@ -1324,16 +1406,18 @@ final class DockController: ObservableObject {
         )
         popover.show(
             content: content,
-            size: TrayStackView.preferredSize(itemCount: appManager.trayItems.count),
+            size: TrayStackView.preferredSize(itemCount: appManager.trayItems.count, showsHint: showsHint),
             anchor: screenRect(of: slot),
             edge: settings.dockEdge,
             screen: currentScreen
         )
     }
 
-    private func showDownloadsPanel(anchor slot: DockSlot) {
-        files.refreshDownloads()
-        let content = DownloadsStackView(
+    private func showFolderPanel(path: String, anchor slot: DockSlot) {
+        let folder = FolderStack(path: path, sortMode: settings.sortMode(forFolder: path))
+        files.refresh(folderAt: path)
+        let content = FolderStackView(
+            folder: folder,
             files: files,
             theme: settings.appearanceTheme,
             onOpen: { [weak self] entry in
@@ -1348,13 +1432,13 @@ final class DockController: ObservableObject {
                 self?.files.moveToTrash([entry.url])
             },
             onOpenFolder: { [weak self] in
-                self?.files.openDownloadsFolder()
+                self?.files.openFolder(path)
                 self?.closePopover()
             }
         )
         popover.show(
             content: content,
-            size: DownloadsStackView.preferredSize(entryCount: files.downloads.count),
+            size: FolderStackView.preferredSize(entryCount: files.entries(for: path).count),
             anchor: screenRect(of: slot),
             edge: settings.dockEdge,
             screen: currentScreen
@@ -1390,8 +1474,12 @@ final class DockController: ObservableObject {
             failure.messageText = "没能清倒废纸篓"
             failure.informativeText = "请在「系统设置 → 隐私与安全性 → 自动化」中允许 OrbDock 控制“访达”，然后再试一次。"
             failure.alertStyle = .informational
+            failure.addButton(withTitle: "打开系统设置")
+            failure.addButton(withTitle: "好")
             failure.window.level = .modalPanel
-            failure.runModal()
+            if failure.runModal() == .alertFirstButtonReturn {
+                PrivacySettingsPane.automation.open()
+            }
         }
     }
 
@@ -1402,13 +1490,15 @@ final class DockController: ObservableObject {
         closeStrip(animated: false)
         let menu: NSMenu
         switch kind {
+        case .app(let id)? where appManager.isSelf(id):
+            menu = DockMenus.selfMenu(controller: self)
         case .app(let id)?:
             guard let item = appManager.item(withID: id) else { return }
             menu = DockMenus.appMenu(for: item, controller: self)
         case .trayStack?:
             menu = DockMenus.trayStackMenu(controller: self)
-        case .downloads?:
-            menu = DockMenus.downloadsMenu(controller: self)
+        case .folder(let path)?:
+            menu = DockMenus.folderMenu(path: path, controller: self)
         case .trash?:
             menu = DockMenus.trashMenu(controller: self)
         case nil:
@@ -1423,6 +1513,10 @@ final class DockController: ObservableObject {
     func openPreferences(tab: PreferencesTab? = nil) {
         closePopover()
         onOpenPreferences?(tab)
+    }
+
+    func closePreferences() {
+        onClosePreferences?()
     }
 }
 

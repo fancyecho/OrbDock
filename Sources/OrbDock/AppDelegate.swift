@@ -10,6 +10,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let preferencesNavigation = PreferencesNavigation()
     private var cancellables = Set<AnyCancellable>()
     private var trustPollTimer: Timer?
+    /// The app that was frontmost before Preferences opened; it gets focus back on close.
+    private var appBeforePreferences: NSRunningApplication?
     private let settings = OrbDockSettings.shared
     private let appManager = AppManager.shared
     private let systemDock = SystemDockManager.shared
@@ -22,6 +24,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         dockController.onOpenPreferences = { [weak self] tab in
             self?.openPreferencesWindow(tab: tab)
         }
+        dockController.onClosePreferences = { [weak self] in
+            self?.preferencesWindow?.close()
+        }
+        NSApp.mainMenu = makeMainMenu()
 
         setupMenuBar()
         setupHotKey()
@@ -129,6 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let tab {
             preferencesNavigation.selectedTab = tab
         }
+        showSelfWhilePreferencesAreOpen()
         if let window = preferencesWindow {
             bringToFront(window)
             return
@@ -145,7 +152,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         window.center()
 
         preferencesWindow = window
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            self?.preferencesDidClose()
+        }
         bringToFront(window)
+    }
+
+    /// While Preferences is open OrbDock behaves like a normal app: it shows in the Dock and in
+    /// ⌘Tab, with a menu bar. Afterwards it goes back to being a background utility.
+    private func showSelfWhilePreferencesAreOpen() {
+        guard NSApp.activationPolicy() != .regular else { return }
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        if frontmost?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            appBeforePreferences = frontmost
+        }
+        NSApp.setActivationPolicy(.regular)
+        appManager.setShowsSelf(true)
+    }
+
+    private func preferencesDidClose() {
+        appManager.setShowsSelf(false)
+        NSApp.setActivationPolicy(.accessory)
+        if let previous = appBeforePreferences, !previous.isTerminated {
+            NSApp.yieldActivation(to: previous)
+            previous.activate()
+        }
+        appBeforePreferences = nil
+    }
+
+    /// Only visible while Preferences is open. There is deliberately no ⌘Q: quitting OrbDock
+    /// takes the Dock away, so it should never happen by reflex while closing a settings window.
+    private func makeMainMenu() -> NSMenu {
+        let main = NSMenu()
+
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu(title: "OrbDock")
+        appMenu.addItem(ClosureMenuItem(title: "关于 OrbDock") { [weak self] in
+            self?.openPreferencesWindow(tab: .about)
+        })
+        appMenu.addItem(.separator())
+        let preferences = ClosureMenuItem(title: "偏好设置…") { [weak self] in
+            self?.openPreferencesWindow()
+        }
+        preferences.keyEquivalent = ","
+        preferences.keyEquivalentModifierMask = [.command]
+        appMenu.addItem(preferences)
+        appMenu.addItem(.separator())
+        let hide = NSMenuItem(title: "隐藏 OrbDock", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(hide)
+        appMenu.addItem(.separator())
+        appMenu.addItem(ClosureMenuItem(title: "重新启动 OrbDock") { AppRelauncher.relaunch() })
+        appMenu.addItem(ClosureMenuItem(title: "退出 OrbDock") { NSApp.terminate(nil) })
+        appItem.submenu = appMenu
+        main.addItem(appItem)
+
+        let windowItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(NSMenuItem(title: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m"))
+        windowMenu.addItem(NSMenuItem(title: "关闭", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
+        windowItem.submenu = windowMenu
+        main.addItem(windowItem)
+        NSApp.windowsMenu = windowMenu
+        return main
     }
 
     /// macOS 14+ may decline activation for an accessory app that was launched in the

@@ -75,6 +75,17 @@ enum DockMenus {
         return menu
     }
 
+    // MARK: OrbDock Itself
+
+    /// OrbDock's own tile (shown while its window is open). Kept free of Accessibility calls,
+    /// which would deadlock when aimed at our own process from the main thread.
+    static func selfMenu(controller: DockController) -> NSMenu {
+        let menu = NSMenu(title: "OrbDock")
+        menu.addItem(ClosureMenuItem(title: "显示偏好设置") { controller.openPreferences() })
+        menu.addItem(ClosureMenuItem(title: "关闭偏好设置") { controller.closePreferences() })
+        return menu
+    }
+
     // MARK: Tray Tile
 
     static func trayStackMenu(controller: DockController) -> NSMenu {
@@ -88,15 +99,36 @@ enum DockMenus {
 
     // MARK: Files
 
-    static func downloadsMenu(controller: DockController) -> NSMenu {
-        let menu = NSMenu(title: "下载")
+    static func folderMenu(path: String, controller: DockController) -> NSMenu {
+        let settings = controller.settings
         let files = controller.files
-        menu.addItem(ClosureMenuItem(title: "打开“下载”文件夹") { files.openDownloadsFolder() })
-        if let newest = files.downloads.first {
-            menu.addItem(ClosureMenuItem(title: "在访达中显示最新文件") { files.reveal(newest) })
-        }
+        let name = FileManager.default.displayName(atPath: path)
+        let menu = NSMenu(title: name)
+
+        menu.addItem(ClosureMenuItem(title: "打开“\(name)”") { files.openFolder(path) })
+        menu.addItem(ClosureMenuItem(title: "在访达中显示") {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+        })
         menu.addItem(.separator())
-        menu.addItem(ClosureMenuItem(title: "在 Dock 中隐藏“下载”") { controller.settings.showDownloads = false })
+
+        let sort = NSMenuItem(title: "排序方式", action: nil, keyEquivalent: "")
+        let sortMenu = NSMenu()
+        let current = settings.sortMode(forFolder: path)
+        for mode in FolderSortMode.allCases {
+            let entry = ClosureMenuItem(title: mode.displayName) {
+                settings.folderSortModes[path] = mode.rawValue
+            }
+            entry.state = mode == current ? .on : .off
+            sortMenu.addItem(entry)
+        }
+        sort.submenu = sortMenu
+        menu.addItem(sort)
+
+        menu.addItem(.separator())
+        menu.addItem(ClosureMenuItem(title: "从 Dock 中移除") {
+            settings.folderStacks.removeAll { $0 == path }
+            settings.folderSortModes[path] = nil
+        })
         return menu
     }
 

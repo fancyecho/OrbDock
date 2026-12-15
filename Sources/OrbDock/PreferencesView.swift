@@ -278,12 +278,82 @@ struct PreferencesView: View {
             Section {
                 Toggle("显示正在运行但未固定的应用", isOn: $settings.showRunningApps)
                 Toggle("显示菜单栏与后台应用托盘", isOn: $settings.showTray)
-                Toggle("显示“下载”堆栈", isOn: $settings.showDownloads)
                 Toggle("显示废纸篓", isOn: $settings.showTrash)
             } header: {
                 Text("Dock 中显示")
             } footer: {
-                Text("托盘里是正在运行的菜单栏和后台应用；点击图标会直接弹出它的菜单栏菜单，即使图标被刘海挡住也能用。")
+                Text("托盘收纳了正在运行的菜单栏和后台应用；点开后点任意一个，就会弹出它的菜单栏菜单，即使图标被刘海挡住也能用。")
+            }
+
+            Section {
+                if settings.folderStacks.isEmpty {
+                    HStack {
+                        Text("还没有文件夹堆栈")
+                            .font(.system(size: 12.5))
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        if let downloads = OrbDockSettings.defaultDownloadsPath {
+                            Button("添加“下载”") { settings.folderStacks.append(downloads) }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                        }
+                    }
+                } else {
+                    ForEach(settings.folderStacks, id: \.self) { path in
+                        HStack(spacing: 10) {
+                            Image(nsImage: NSWorkspace.shared.icon(forFile: path))
+                                .resizable()
+                                .frame(width: 24, height: 24)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(FileManager.default.displayName(atPath: path))
+                                    .font(.system(size: 13, weight: .medium))
+                                Text((path as NSString).abbreviatingWithTildeInPath)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer()
+                            Picker("", selection: Binding(
+                                get: { settings.sortMode(forFolder: path) },
+                                set: { settings.folderSortModes[path] = $0.rawValue }
+                            )) {
+                                ForEach(FolderSortMode.allCases) { mode in
+                                    Text(mode.displayName).tag(mode)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 104)
+                            Button(role: .destructive) {
+                                settings.folderStacks.removeAll { $0 == path }
+                                settings.folderSortModes[path] = nil
+                            } label: {
+                                Image(systemName: "minus.circle")
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundColor(.secondary)
+                            .help("从 Dock 中移除")
+                        }
+                        .padding(.vertical, 1)
+                    }
+                    .onMove { source, destination in
+                        settings.folderStacks.move(fromOffsets: source, toOffset: destination)
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("文件夹堆栈 · 拖动排序")
+                    Spacer()
+                    Button {
+                        chooseFolderStacks()
+                    } label: {
+                        Label("添加文件夹", systemImage: "plus")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .buttonStyle(.link)
+                }
+            } footer: {
+                Text("像原生 Dock 一样，也可以直接把文件夹从访达拖到 Dock 上。点开堆栈可以看到最近的文件，并能把文件直接拖出去。")
             }
 
             Section {
@@ -640,6 +710,24 @@ struct PreferencesView: View {
     }
 
     // MARK: - Helpers
+
+    private func chooseFolderStacks() {
+        NSApp.activate()
+        let panel = NSOpenPanel()
+        panel.title = "选择要放进 Dock 的文件夹"
+        panel.prompt = "添加"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        panel.treatsFilePackagesAsDirectories = false
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            let path = url.standardizedFileURL.path
+            if !settings.folderStacks.contains(path) {
+                settings.folderStacks.append(path)
+            }
+        }
+    }
 
     private func permissionHint(_ text: String, action: @escaping () -> Void) -> some View {
         HStack {

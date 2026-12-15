@@ -39,23 +39,24 @@ final class AccessibilityService: ObservableObject {
         return trusted
     }
 
-    /// Shows the system prompt that links to Privacy & Security → Accessibility.
+    /// Explicit request (a button): registers OrbDock in the permission list and opens the
+    /// System Settings page directly. The system's own prompt appears only once per app, so it
+    /// cannot be relied on for a second attempt.
     func requestTrust() {
+        promptOnce()
+        PrivacySettingsPane.accessibility.open()
+    }
+
+    /// Implicit request (e.g. clicking a tray item): the gentle system prompt, at most once a launch.
+    func requestTrustIfNeeded() {
+        guard !refreshTrust(), !hasPromptedThisSession else { return }
+        promptOnce()
+    }
+
+    private func promptOnce() {
         let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
         hasPromptedThisSession = true
-    }
-
-    /// Prompts at most once per launch, for implicit requests (e.g. clicking a tray item).
-    func requestTrustIfNeeded() {
-        guard !refreshTrust(), !hasPromptedThisSession else { return }
-        requestTrust()
-    }
-
-    func openAccessibilitySettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
-        }
     }
 
     // MARK: - Windows
@@ -162,6 +163,28 @@ final class AccessibilityService: ObservableObject {
         AXUIElementSetMessagingTimeout(app, Self.messagingTimeout)
         guard let extras = AXAttribute.element(app, "AXExtrasMenuBar") else { return [] }
         return AXAttribute.elements(extras, kAXChildrenAttribute) ?? []
+    }
+}
+
+// MARK: - System Settings
+
+/// Deep links into Privacy & Security. On macOS 27 the Accessibility page is titled
+/// "系统与 App 保护覆盖"; the legacy anchors still land on the right pages.
+enum PrivacySettingsPane: String {
+    case accessibility = "Privacy_Accessibility"
+    case screenRecording = "Privacy_ScreenCapture"
+    case automation = "Privacy_Automation"
+
+    func open() {
+        let candidates = [
+            "x-apple.systempreferences:com.apple.preference.security?\(rawValue)",
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?\(rawValue)"
+        ]
+        for candidate in candidates {
+            if let url = URL(string: candidate), NSWorkspace.shared.open(url) {
+                return
+            }
+        }
     }
 }
 

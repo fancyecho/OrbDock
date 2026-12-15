@@ -20,6 +20,22 @@ final class AppManager: ObservableObject {
     @Published private(set) var trayItems: [DockItem] = []
     /// Apps the user just launched from the Dock and that have not finished starting.
     @Published private(set) var launchingIDs: Set<String> = []
+    /// While OrbDock's own window is open it appears in the Dock like any other app.
+    @Published private(set) var showsSelf = false
+
+    var selfItemID: String {
+        Bundle.main.bundleIdentifier ?? Bundle.main.bundlePath
+    }
+
+    func isSelf(_ id: String) -> Bool {
+        id == selfItemID
+    }
+
+    func setShowsSelf(_ shows: Bool) {
+        guard shows != showsSelf else { return }
+        showsSelf = shows
+        refresh()
+    }
 
     private let settings = OrbDockSettings.shared
     private let accessibility = AccessibilityService.shared
@@ -306,7 +322,7 @@ final class AppManager: ObservableObject {
             alsoRunning: Set(newPinned.filter(\.isRunning).map(\.id))
         )
         let runningByID = Dictionary(uniqueKeysWithValues: regularRunning.map { ($0.id, $0) })
-        let newRunningOnly: [DockItem] = orderedIDs.compactMap { id in
+        var newRunningOnly: [DockItem] = orderedIDs.compactMap { id in
             guard let entry = runningByID[id] else { return nil }
             return makeItem(
                 id: id,
@@ -316,6 +332,16 @@ final class AppManager: ObservableObject {
                 frontmost: frontmost,
                 isPinned: false
             )
+        }
+        if showsSelf {
+            newRunningOnly.append(makeItem(
+                id: selfItemID,
+                bundleID: Bundle.main.bundleIdentifier,
+                url: Bundle.main.bundleURL,
+                runningApp: NSRunningApplication.current,
+                frontmost: frontmost,
+                isPinned: false
+            ))
         }
 
         let homeAppsPrefix = FileManager.default.homeDirectoryForCurrentUser

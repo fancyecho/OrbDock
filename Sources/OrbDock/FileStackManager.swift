@@ -7,32 +7,47 @@ struct FileEntry: Identifiable, Equatable {
     let url: URL
     let name: String
     let addedDate: Date
+    let modifiedDate: Date
     let isDirectory: Bool
 
     var id: URL { url }
 }
 
-/// Backs the Downloads stack and the Trash tile.
+/// A folder kept in the Dock as a stack (Downloads by default, like the native Dock).
+struct FolderStack: Equatable {
+    let path: String
+    let sortMode: FolderSortMode
+
+    var url: URL { URL(fileURLWithPath: path, isDirectory: true) }
+
+    var displayName: String {
+        FileManager.default.displayName(atPath: path)
+    }
+}
+
+/// Backs the folder stacks and the Trash tile.
 ///
-/// Folder access is deferred until the Dock is first shown, so the macOS privacy prompt for the
-/// Downloads folder appears in context rather than at login. Changes are picked up through a
-/// file-system event source on the folder, not by polling.
+/// Folder access is deferred until the Dock is first shown, so macOS privacy prompts (Downloads,
+/// Documents, Desktop) appear in context rather than at login. Every folder is watched with a
+/// file-system event source instead of polling, and all file I/O stays off the main thread —
+/// opening a protected folder blocks until the user answers the consent prompt.
 final class FileStackManager: ObservableObject {
     static let shared = FileStackManager()
 
-    static let stackLimit = 24
+    static let stackLimit = 40
 
-    @Published private(set) var downloads: [FileEntry] = []
+    /// Most recent entries per folder path, already sorted for display.
+    @Published private(set) var contents: [String: [FileEntry]] = [:]
     @Published private(set) var isTrashFull: Bool = false
     @Published private(set) var thumbnails: [URL: NSImage] = [:]
 
-    let downloadsURL: URL? = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
     let trashURL: URL? = FileManager.default.urls(for: .trashDirectory, in: .userDomainMask).first
 
     private let ioQueue = DispatchQueue(label: "com.orbdock.files", qos: .utility)
-    private var directorySource: DispatchSourceFileSystemObject?
+    private var folders: [FolderStack] = []
+    private var watchers: [String: DispatchSourceFileSystemObject] = [:]
+    private var pendingRefreshes: [String: DispatchWorkItem] = [:]
     private var isActive = false
-    private var pendingRefresh: DispatchWorkItem?
     private var iconCache: [URL: NSImage] = [:]
     private var requestedThumbnails = Set<URL>()
     private var trashKnownFull = false
@@ -40,61 +55,99 @@ final class FileStackManager: ObservableObject {
     private init() {}
 
     deinit {
-        directorySource?.cancel()
+        watchers.values.forEach { $0.cancel() }
     }
 
-    /// Starts watching Downloads (idempotent). Safe to call on every Dock reveal.
+    /// Starts reading and watching the configured folders (idempotent; called on Dock reveal).
     func activate() {
         refreshTrash()
         guard !isActive else { return }
         isActive = true
-        refreshDownloads()
-        startWatchingDownloads()
+        syncWatchers()
     }
 
-    // MARK: - Downloads
+    /// Updates which folders are stacked and how each is sorted.
+    func setFolders(_ newFolders: [FolderStack]) {
+        guard newFolders != folders else { return }
+        let sortChanged = Set(newFolders.filter { new in
+            folders.contains { $0.path == new.path && $0.sortMode != new.sortMode }
+        }.map(\.path))
+        folders = newFolders
+        guard isActive else { return }
+        syncWatchers()
+        sortChanged.forEach(refresh(folderAt:))
+    }
 
-    func refreshDownloads() {
-        guard let folder = downloadsURL else { return }
+    func entries(for path: String) -> [FileEntry] {
+        contents[path] ?? []
+    }
+
+    // MARK: - Reading Folders
+
+    func refresh(folderAt path: String) {
+        guard let folder = folders.first(where: { $0.path == path }) else { return }
         ioQueue.async { [weak self] in
-            let entries = Self.recentEntries(in: folder, limit: Self.stackLimit)
+            let entries = Self.recentEntries(in: folder.url, sortedBy: folder.sortMode, limit: Self.stackLimit)
             DispatchQueue.main.async {
-                guard let self else { return }
-                if self.downloads != entries {
-                    self.downloads = entries
+                guard let self, self.folders.contains(where: { $0.path == path }) else { return }
+                if self.contents[path] != entries {
+                    self.contents[path] = entries
                 }
             }
         }
     }
 
-    static func recentEntries(in folder: URL, limit: Int) -> [FileEntry] {
-        let keys: [URLResourceKey] = [.addedToDirectoryDateKey, .creationDateKey, .isDirectoryKey, .isPackageKey]
+    static func recentEntries(in folder: URL, sortedBy sortMode: FolderSortMode, limit: Int) -> [FileEntry] {
+        let keys: [URLResourceKey] = [
+            .addedToDirectoryDateKey, .contentModificationDateKey, .creationDateKey, .isDirectoryKey, .isPackageKey
+        ]
         guard let urls = try? FileManager.default.contentsOfDirectory(
             at: folder,
             includingPropertiesForKeys: keys,
             options: [.skipsHiddenFiles]
         ) else { return [] }
 
-        let entries: [FileEntry] = urls.compactMap { url in
+        let entries: [FileEntry] = urls.map { url in
             let values = try? url.resourceValues(forKeys: Set(keys))
-            let added = values?.addedToDirectoryDate ?? values?.creationDate ?? .distantPast
-            let isFolder = (values?.isDirectory ?? false) && !(values?.isPackage ?? false)
+            let created = values?.creationDate ?? .distantPast
             return FileEntry(
                 url: url,
                 name: FileManager.default.displayName(atPath: url.path),
-                addedDate: added,
-                isDirectory: isFolder
+                addedDate: values?.addedToDirectoryDate ?? created,
+                modifiedDate: values?.contentModificationDate ?? created,
+                isDirectory: (values?.isDirectory ?? false) && !(values?.isPackage ?? false)
             )
         }
-        return Array(entries.sorted { $0.addedDate > $1.addedDate }.prefix(limit))
+        return Array(sorted(entries, by: sortMode).prefix(limit))
     }
 
-    /// Opening a privacy-protected folder blocks the calling thread until the user answers the
-    /// macOS consent prompt, so it must never happen on the main thread.
-    private func startWatchingDownloads() {
-        guard let folder = downloadsURL else { return }
+    static func sorted(_ entries: [FileEntry], by sortMode: FolderSortMode) -> [FileEntry] {
+        switch sortMode {
+        case .dateAdded:
+            return entries.sorted { $0.addedDate > $1.addedDate }
+        case .dateModified:
+            return entries.sorted { $0.modifiedDate > $1.modifiedDate }
+        case .name:
+            return entries.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
+    }
+
+    private func syncWatchers() {
+        let wanted = Set(folders.map(\.path))
+        for (path, source) in watchers where !wanted.contains(path) {
+            source.cancel()
+            watchers[path] = nil
+            contents[path] = nil
+        }
+        for folder in folders where watchers[folder.path] == nil {
+            startWatching(folder.path)
+            refresh(folderAt: folder.path)
+        }
+    }
+
+    private func startWatching(_ path: String) {
         ioQueue.async { [weak self] in
-            let descriptor = Darwin.open(folder.path, O_EVTONLY)
+            let descriptor = Darwin.open(path, O_EVTONLY)
             guard descriptor >= 0 else { return }
             let source = DispatchSource.makeFileSystemObjectSource(
                 fileDescriptor: descriptor,
@@ -102,22 +155,29 @@ final class FileStackManager: ObservableObject {
                 queue: .main
             )
             source.setEventHandler { [weak self] in
-                self?.scheduleRefresh()
+                self?.scheduleRefresh(path)
             }
             source.setCancelHandler {
                 Darwin.close(descriptor)
             }
-            source.resume()
             DispatchQueue.main.async {
-                self?.directorySource = source
+                guard let self, self.folders.contains(where: { $0.path == path }), self.watchers[path] == nil else {
+                    source.cancel()
+                    return
+                }
+                source.resume()
+                self.watchers[path] = source
             }
         }
     }
 
-    private func scheduleRefresh() {
-        pendingRefresh?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.refreshDownloads() }
-        pendingRefresh = work
+    private func scheduleRefresh(_ path: String) {
+        pendingRefreshes[path]?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.pendingRefreshes[path] = nil
+            self?.refresh(folderAt: path)
+        }
+        pendingRefreshes[path] = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
@@ -128,6 +188,10 @@ final class FileStackManager: ObservableObject {
         let image = NSWorkspace.shared.icon(forFile: entry.url.path)
         iconCache[entry.url] = image
         return image
+    }
+
+    func folderIcon(for path: String) -> NSImage {
+        NSWorkspace.shared.icon(forFile: path)
     }
 
     /// Best available preview: a Quick Look thumbnail once generated, the file icon until then.
@@ -183,9 +247,8 @@ final class FileStackManager: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([entry.url])
     }
 
-    func openDownloadsFolder() {
-        guard let folder = downloadsURL else { return }
-        NSWorkspace.shared.open(folder)
+    func openFolder(_ path: String) {
+        NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true))
     }
 
     func openTrash() {
@@ -228,7 +291,7 @@ final class FileStackManager: ObservableObject {
                     self.trashKnownFull = true
                     self.isTrashFull = true
                 }
-                self.refreshDownloads()
+                self.folders.forEach { self.refresh(folderAt: $0.path) }
                 completion?(error == nil)
             }
         }

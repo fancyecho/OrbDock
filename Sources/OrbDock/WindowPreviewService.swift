@@ -160,9 +160,13 @@ final class WindowPreviewService: ObservableObject {
         return authorized
     }
 
+    /// The system prompt only ever appears once, so the settings page is opened as well.
     func requestCaptureAccess() {
         _ = CGRequestScreenCaptureAccess()
         refreshAuthorization()
+        if !isCaptureAuthorized {
+            PrivacySettingsPane.screenRecording.open()
+        }
     }
 
     /// Delivers the app's windows: immediately from Accessibility, then again once

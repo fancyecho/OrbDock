@@ -203,8 +203,9 @@ struct DockRootView: View {
             return appManager.item(withID: id)?.name
         case .trayStack:
             return "菜单栏应用 · \(appManager.trayItems.count)"
-        case .downloads:
-            return "下载"
+        case .folder(let path):
+            guard path != DockPanelMetrics.externalFolderPlaceholderID else { return nil }
+            return FileManager.default.displayName(atPath: path)
         case .trash:
             return "废纸篓"
         }
@@ -214,7 +215,7 @@ struct DockRootView: View {
         switch drag.source {
         case .dockItem(let id, _):
             return appManager.item(withID: id)?.icon ?? NSImage()
-        case .externalApplication(let url):
+        case .externalApplication(let url), .externalFolder(let url):
             return NSWorkspace.shared.icon(forFile: url.path)
         }
     }
@@ -303,15 +304,20 @@ struct DockBarView: View {
             )
             .scaleEffect(scale, anchor: anchor)
             .animation(.spring(response: 0.2, dampingFraction: 0.82), value: scale)
-        case .downloads:
-            DownloadsTileView(
-                files: files,
-                iconSize: slot.iconSize,
-                isOpen: controller.openStack == .downloads,
-                isPressed: isPressed
-            )
-            .scaleEffect(scale, anchor: anchor)
-            .animation(.spring(response: 0.2, dampingFraction: 0.82), value: scale)
+        case .folder(let path):
+            if path == DockPanelMetrics.externalFolderPlaceholderID {
+                Color.clear
+            } else {
+                FolderStackTileView(
+                    path: path,
+                    files: files,
+                    iconSize: slot.iconSize,
+                    isOpen: controller.openStack == slot.kind,
+                    isPressed: isPressed
+                )
+                .scaleEffect(scale, anchor: anchor)
+                .animation(.spring(response: 0.2, dampingFraction: 0.82), value: scale)
+            }
         case .trash:
             TrashTileView(
                 isFull: files.isTrashFull,
@@ -631,17 +637,20 @@ private extension Array {
     }
 }
 
-private struct DownloadsTileView: View {
+/// A folder stack: its newest items fanned like the native Dock's stacks, or the folder's own
+/// icon while it is empty.
+private struct FolderStackTileView: View {
+    let path: String
     @ObservedObject var files: FileStackManager
     let iconSize: CGFloat
     let isOpen: Bool
     let isPressed: Bool
 
     var body: some View {
-        let recent = Array(files.downloads.prefix(3))
+        let recent = Array(files.entries(for: path).prefix(3))
         ZStack {
             if recent.isEmpty {
-                IconImage(image: folderIcon, size: iconSize)
+                IconImage(image: files.folderIcon(for: path), size: iconSize)
             } else {
                 // Newest file on top, older ones fanned behind it.
                 ForEach(Array(recent.enumerated().reversed()), id: \.element.id) { index, entry in
@@ -659,13 +668,6 @@ private struct DownloadsTileView: View {
 
     private func fanAngle(_ index: Int) -> Double {
         [0, -9, 8][min(index, 2)]
-    }
-
-    private var folderIcon: NSImage {
-        if let url = files.downloadsURL {
-            return NSWorkspace.shared.icon(forFile: url.path)
-        }
-        return NSImage(named: NSImage.folderName) ?? NSImage()
     }
 }
 

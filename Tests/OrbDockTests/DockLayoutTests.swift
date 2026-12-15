@@ -9,7 +9,7 @@ final class DockLayoutTests: XCTestCase {
         pinned: [String] = ["finder", "safari", "notes"],
         running: [String] = ["xcode", "music"],
         tray: [String] = ["t1", "t2", "t3"],
-        downloads: Bool = true,
+        folders: [String] = ["/Users/me/Downloads"],
         trash: Bool = true,
         maxLength: CGFloat = 2000
     ) -> DockLayoutInput {
@@ -19,7 +19,7 @@ final class DockLayoutTests: XCTestCase {
             pinnedIDs: pinned,
             runningIDs: running,
             trayIDs: tray,
-            showDownloads: downloads,
+            folderIDs: folders,
             showTrash: trash,
             maxLength: maxLength
         )
@@ -32,7 +32,7 @@ final class DockLayoutTests: XCTestCase {
             .app("finder"), .app("safari"), .app("notes"),
             .app("xcode"), .app("music"),
             .trayStack,
-            .downloads, .trash
+            .folder("/Users/me/Downloads"), .trash
         ])
         XCTAssertEqual(layout.dividerOffsets.count, 3)
         XCTAssertEqual(layout.slots.map(\.section), [
@@ -41,7 +41,7 @@ final class DockLayoutTests: XCTestCase {
     }
 
     func testEmptySectionsAddNoDividers() {
-        let layout = DockLayout.make(input(running: [], tray: [], downloads: false, trash: false))
+        let layout = DockLayout.make(input(running: [], tray: [], folders: [], trash: false))
         XCTAssertTrue(layout.dividerOffsets.isEmpty)
         XCTAssertEqual(layout.slots.count, 3)
     }
@@ -50,7 +50,7 @@ final class DockLayoutTests: XCTestCase {
         let m = DockLayoutMetrics.self
         let layout = DockLayout.make(input())
         let tileExtent = 48 + m.tileGap
-        // 3 pinned + 2 running + 1 tray tile + downloads + trash.
+        // 3 pinned + 2 running + 1 tray tile + one folder stack + trash.
         let expected = m.endPadding * 2
             + 8 * tileExtent
             + 3 * m.dividerExtent
@@ -123,9 +123,16 @@ final class DockLayoutTests: XCTestCase {
         XCTAssertFalse(layout.slots.contains { $0.kind == .trayStack })
     }
 
+    func testFolderStacksKeepTheirOrderBeforeTheTrash() {
+        let layout = DockLayout.make(input(folders: ["/a/Downloads", "/a/Projects", "/a/Screenshots"]))
+        let files = layout.slots.filter { $0.section == .files }.map(\.kind)
+        XCTAssertEqual(files, [.folder("/a/Downloads"), .folder("/a/Projects"), .folder("/a/Screenshots"), .trash])
+        XCTAssertEqual(DockSlotKind.folder("/a/Projects").folderPath, "/a/Projects")
+    }
+
     func testStackKinds() {
         XCTAssertTrue(DockSlotKind.trayStack.isStack)
-        XCTAssertTrue(DockSlotKind.downloads.isStack)
+        XCTAssertTrue(DockSlotKind.folder("/tmp").isStack)
         XCTAssertFalse(DockSlotKind.trash.isStack)
         XCTAssertFalse(DockSlotKind.app("x").isStack)
     }
@@ -158,7 +165,7 @@ final class DockLayoutTests: XCTestCase {
     }
 
     func testEmptyDockKeepsAMinimumLength() {
-        let layout = DockLayout.make(input(pinned: [], running: [], tray: [], downloads: false, trash: false))
+        let layout = DockLayout.make(input(pinned: [], running: [], tray: [], folders: [], trash: false))
         XCTAssertEqual(layout.length, DockLayoutMetrics.minimumLength)
         XCTAssertTrue(layout.slots.isEmpty)
     }

@@ -126,6 +126,22 @@ enum LingerDuration: String, CaseIterable, Identifiable {
     }
 }
 
+enum FolderSortMode: String, CaseIterable, Identifiable {
+    case dateAdded
+    case dateModified
+    case name
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .dateAdded: return "添加日期"
+        case .dateModified: return "修改日期"
+        case .name: return "名称"
+        }
+    }
+}
+
 enum AppearanceTheme: String, CaseIterable, Identifiable {
     case systemGlass = "systemGlass"
     case clearGlass = "clearGlass"
@@ -224,7 +240,10 @@ final class OrbDockSettings: ObservableObject {
         static let hotkeyOption = "orbdock.hotkeyOption"
         static let showRunningApps = "orbdock.dock.showRunningApps"
         static let showTray = "orbdock.dock.showTray"
-        static let showDownloads = "orbdock.dock.showDownloads"
+        static let legacyShowDownloads = "orbdock.dock.showDownloads"
+        static let folderStacks = "orbdock.dock.folderStacks"
+        static let folderSortModes = "orbdock.dock.folderSortModes"
+        static let trayHintShows = "orbdock.dock.trayHintShows"
         static let showTrash = "orbdock.dock.showTrash"
         static let hideOnTyping = "orbdock.dock.hideOnTyping"
         static let showWindowPreviews = "orbdock.dock.showWindowPreviews"
@@ -286,8 +305,27 @@ final class OrbDockSettings: ObservableObject {
         didSet { defaults.set(showTray, forKey: Key.showTray) }
     }
 
-    @Published var showDownloads: Bool {
-        didSet { defaults.set(showDownloads, forKey: Key.showDownloads) }
+    /// Folder stacks shown beside the Trash, in order (absolute paths). Defaults to Downloads.
+    @Published var folderStacks: [String] {
+        didSet { defaults.set(folderStacks, forKey: Key.folderStacks) }
+    }
+
+    @Published var folderSortModes: [String: String] {
+        didSet { defaults.set(folderSortModes, forKey: Key.folderSortModes) }
+    }
+
+    func sortMode(forFolder path: String) -> FolderSortMode {
+        FolderSortMode(rawValue: folderSortModes[path] ?? "") ?? .dateAdded
+    }
+
+    /// How many times the tray panel has shown its usage hint (it retires after a few).
+    var trayHintShows: Int {
+        get { defaults.integer(forKey: Key.trayHintShows) }
+        set { defaults.set(newValue, forKey: Key.trayHintShows) }
+    }
+
+    static var defaultDownloadsPath: String? {
+        FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first?.path
     }
 
     @Published var showTrash: Bool {
@@ -347,7 +385,14 @@ final class OrbDockSettings: ObservableObject {
         self.hotkeyOption = stored(Key.hotkeyOption, default: HotkeyOption.controlGrave)
         self.showRunningApps = storedBool(Key.showRunningApps, default: true)
         self.showTray = storedBool(Key.showTray, default: true)
-        self.showDownloads = storedBool(Key.showDownloads, default: true)
+        if let folders = defaults.stringArray(forKey: Key.folderStacks) {
+            self.folderStacks = folders
+        } else {
+            // Migrate the 1.1 Downloads toggle: Downloads stays the default stack.
+            let showDownloads = storedBool(Key.legacyShowDownloads, default: true)
+            self.folderStacks = showDownloads ? [Self.defaultDownloadsPath].compactMap { $0 } : []
+        }
+        self.folderSortModes = defaults.dictionary(forKey: Key.folderSortModes) as? [String: String] ?? [:]
         self.showTrash = storedBool(Key.showTrash, default: true)
         self.hideOnTyping = storedBool(Key.hideOnTyping, default: true)
         self.showWindowPreviews = storedBool(Key.showWindowPreviews, default: true)

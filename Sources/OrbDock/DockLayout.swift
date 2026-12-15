@@ -12,7 +12,8 @@ enum DockSlotKind: Hashable {
     case app(String)
     /// All menu-bar / background apps, gathered into one tile that opens a panel.
     case trayStack
-    case downloads
+    /// A folder stack, identified by its path (Downloads by default).
+    case folder(String)
     case trash
 
     var appID: String? {
@@ -20,9 +21,14 @@ enum DockSlotKind: Hashable {
         return nil
     }
 
+    var folderPath: String? {
+        if case .folder(let path) = self { return path }
+        return nil
+    }
+
     /// Tiles that open a panel when clicked.
     var isStack: Bool {
-        self == .trayStack || self == .downloads
+        self == .trayStack || folderPath != nil
     }
 }
 
@@ -65,7 +71,8 @@ struct DockLayoutInput: Equatable {
     var runningIDs: [String]
     /// Only presence matters: any tray apps collapse into a single tray tile.
     var trayIDs: [String]
-    var showDownloads: Bool
+    /// Folder stacks (paths), shown before the Trash.
+    var folderIDs: [String]
     var showTrash: Bool
     /// Longest bar the screen can hold; icons shrink to fit beyond it (like the native Dock).
     var maxLength: CGFloat
@@ -101,7 +108,7 @@ struct DockLayout: Equatable {
             .pinned: input.pinnedIDs.map { .app($0) },
             .running: input.runningIDs.map { .app($0) },
             .tray: input.trayIDs.isEmpty ? [] : [.trayStack],
-            .files: (input.showDownloads ? [DockSlotKind.downloads] : []) + (input.showTrash ? [.trash] : [])
+            .files: input.folderIDs.map { .folder($0) } + (input.showTrash ? [.trash] : [])
         ]
         let nonEmptySections = DockSection.allCases.filter { !(sectionTiles[$0] ?? []).isEmpty }
         let tileCount = nonEmptySections.reduce(0) { $0 + (sectionTiles[$1]?.count ?? 0) }
