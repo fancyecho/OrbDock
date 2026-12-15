@@ -33,17 +33,27 @@ struct OrbGlassModifier<S: InsettableShape>: ViewModifier {
     var glassID: String? = nil
     var namespace: Namespace.ID? = nil
 
+    @ObservedObject private var settings = OrbDockSettings.shared
+    @Environment(\.colorScheme) private var colorScheme
+
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(macOS 26.0, *) {
-            if let glassID, let namespace {
-                // Shapes sharing an ID inside one GlassEffectContainer morph into each other.
-                content
-                    .glassEffect(resolvedGlass, in: shape)
-                    .glassEffectID(glassID, in: namespace)
-            } else {
-                content
-                    .glassEffect(resolvedGlass, in: shape)
+            Group {
+                if let glassID, let namespace {
+                    // Shapes sharing an ID inside one GlassEffectContainer morph into each other.
+                    content
+                        .glassEffect(resolvedGlass, in: shape)
+                        .glassEffectID(glassID, in: namespace)
+                } else {
+                    content
+                        .glassEffect(resolvedGlass, in: shape)
+                }
+            }
+            .overlay {
+                if settings.softenGlassRim {
+                    rimSoftener
+                }
             }
         } else {
             content
@@ -58,6 +68,25 @@ struct OrbGlassModifier<S: InsettableShape>: ViewModifier {
                     }
                 )
         }
+    }
+
+    /// Liquid Glass offers no control over its specular strength, so a hairline of shade along
+    /// the inside of the edge — strongest at the top, where the highlight is brightest — takes
+    /// the glare off without hiding the glass.
+    private var rimSoftener: some View {
+        let isDark = colorScheme == .dark || theme == .darkGlass
+        let top = isDark ? 0.30 : 0.11
+        let bottom = isDark ? 0.14 : 0.05
+        return shape
+            .strokeBorder(
+                LinearGradient(
+                    colors: [Color.black.opacity(top), Color.black.opacity(bottom)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                lineWidth: 1.6
+            )
+            .allowsHitTesting(false)
     }
 
     @available(macOS 26.0, *)

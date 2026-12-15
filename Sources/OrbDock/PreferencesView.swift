@@ -162,6 +162,8 @@ struct PreferencesView: View {
                     }
                 }
                 .pickerStyle(.segmented)
+
+                Toggle("柔化玻璃边缘高光", isOn: $settings.softenGlassRim)
             } header: {
                 Text("位置与外观")
             } footer: {

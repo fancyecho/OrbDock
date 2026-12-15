@@ -248,6 +248,7 @@ final class OrbDockSettings: ObservableObject {
         static let hideOnTyping = "orbdock.dock.hideOnTyping"
         static let showWindowPreviews = "orbdock.dock.showWindowPreviews"
         static let showBadges = "orbdock.dock.showBadges"
+        static let softenGlassRim = "orbdock.appearance.softenGlassRim"
         static let hiddenTrayIDs = "orbdock.dock.hiddenTrayIDs"
         static let restoreSystemDockOnQuit = "orbdock.restoreSystemDockOnQuit"
         static let hasCompletedOnboarding = "orbdock.dock.onboarded.v1"
@@ -283,6 +284,11 @@ final class OrbDockSettings: ObservableObject {
 
     @Published var magnifyOnHover: Bool {
         didSet { defaults.set(magnifyOnHover, forKey: Key.magnifyOnHover) }
+    }
+
+    /// Tones down the bright specular rim Liquid Glass draws around large shapes.
+    @Published var softenGlassRim: Bool {
+        didSet { defaults.set(softenGlassRim, forKey: Key.softenGlassRim) }
     }
 
     @Published var appearanceTheme: AppearanceTheme {
@@ -381,6 +387,7 @@ final class OrbDockSettings: ObservableObject {
         self.iconSize = min(max(storedIcon, Self.iconSizeRange.lowerBound), Self.iconSizeRange.upperBound)
         self.magnifyOnHover = storedBool(Key.magnifyOnHover, default: true)
         self.appearanceTheme = stored(Key.appearanceTheme, default: AppearanceTheme.systemGlass)
+        self.softenGlassRim = storedBool(Key.softenGlassRim, default: true)
         self.hapticIntensity = stored(Key.hapticIntensity, default: HapticIntensity.subtle)
         self.hotkeyOption = stored(Key.hotkeyOption, default: HotkeyOption.controlGrave)
         self.showRunningApps = storedBool(Key.showRunningApps, default: true)

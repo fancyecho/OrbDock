@@ -1096,22 +1096,24 @@ final class DockController: ObservableObject {
         let bar = barFrame
         let gap = DockPanelMetrics.stripGap + interiorLift
         let inset = DockPanelMetrics.stripEdgeInset
+        // The droplet floats where the name label sits, never touching the bar.
+        let budGap: CGFloat = 10 + interiorLift
         switch layout.edge {
         case .bottom:
             let centerX = bar.minX + slot.iconCenter.x
             let x = min(max(centerX - size.width / 2, inset), panelSize.width - size.width - inset)
             let frame = CGRect(x: x, y: bar.minY - gap - size.height, width: size.width, height: size.height)
-            return (frame, CGRect(x: centerX - 16, y: bar.minY - 7, width: 32, height: 12))
+            return (frame, CGRect(x: centerX - 18, y: bar.minY - budGap - 14, width: 36, height: 14))
         case .left:
             let centerY = bar.minY + slot.iconCenter.y
             let y = min(max(centerY - size.height / 2, inset), panelSize.height - size.height - inset)
             let frame = CGRect(x: bar.maxX + gap, y: y, width: size.width, height: size.height)
-            return (frame, CGRect(x: bar.maxX - 5, y: centerY - 16, width: 12, height: 32))
+            return (frame, CGRect(x: bar.maxX + budGap, y: centerY - 18, width: 14, height: 36))
         case .right:
             let centerY = bar.minY + slot.iconCenter.y
             let y = min(max(centerY - size.height / 2, inset), panelSize.height - size.height - inset)
             let frame = CGRect(x: bar.minX - gap - size.width, y: y, width: size.width, height: size.height)
-            return (frame, CGRect(x: bar.minX - 7, y: centerY - 16, width: 12, height: 32))
+            return (frame, CGRect(x: bar.minX - budGap - 14, y: centerY - 18, width: 14, height: 36))
         }
     }
 

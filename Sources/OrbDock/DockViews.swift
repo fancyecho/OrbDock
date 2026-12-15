@@ -33,26 +33,21 @@ struct DockRootView: View {
                     .transition(.opacity)
             }
 
-            // Spacing lets the window-strip droplet fuse with the bar while it grows out of it;
-            // at rest every glass shape sits farther apart than this, so nothing blobs together.
-            OrbGlassGroup(spacing: 10) {
-                ZStack(alignment: .topLeading) {
+            ZStack(alignment: .topLeading) {
+                // The bar sits alone in its container: transient glass (labels, window strips)
+                // must never merge with it, or the bar's whole shape re-renders and flashes.
+                OrbGlassGroup {
                     DockBarView(controller: controller, settings: settings, appManager: appManager, files: files, badges: badges)
                         .frame(width: bar.width, height: bar.height)
                         .position(x: bar.midX, y: bar.midY)
-
-                    if let strip = controller.windowStrip {
-                        windowStripLayer(strip)
-                    }
-
-                    if let label = tooltip {
-                        DockTooltip(text: label.text, theme: settings.appearanceTheme)
-                            .frame(width: label.frameSize.width, height: label.frameSize.height, alignment: label.alignment)
-                            .position(label.center)
-                            .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: label.growAnchor)))
-                    }
+                        .frame(width: panel.width, height: panel.height, alignment: .topLeading)
                 }
-                .frame(width: panel.width, height: panel.height, alignment: .topLeading)
+
+                // One transient glass shape that morphs between label, droplet and window strip.
+                OrbGlassGroup {
+                    transientGlass
+                        .frame(width: panel.width, height: panel.height, alignment: .topLeading)
+                }
             }
             .offset(controller.isShown ? .zero : hiddenOffset(bar: bar, edge: layout.edge))
             .opacity(controller.isShown ? 1 : 0)
@@ -75,21 +70,16 @@ struct DockRootView: View {
         .applyOrbColorScheme(settings.appearanceTheme)
     }
 
-    // MARK: Window Strip
+    // MARK: Transient Glass (label ↔ window strip)
 
+    private static let transientGlassID = "transientGlass"
+
+    /// At most one of these exists at a time and they share a glass ID, so hovering a running app
+    /// grows its name label straight into the window strip, and closing shrinks it back.
     @ViewBuilder
-    private func windowStripLayer(_ strip: WindowStripState) -> some View {
+    private var transientGlass: some View {
         let theme = settings.appearanceTheme
-        switch strip.phase {
-        case .bud:
-            Capsule(style: .continuous)
-                .fill(Color.primary.opacity(0.001))
-                .frame(width: strip.budFrame.width, height: strip.budFrame.height)
-                .orbGlass(theme: theme, in: Capsule(style: .continuous), fallbackCornerRadius: 6,
-                          morphID: "windowStrip", in: glassNamespace)
-                .position(x: strip.budFrame.midX, y: strip.budFrame.midY)
-                .transition(.opacity)
-        case .open:
+        if let strip = controller.windowStrip, strip.phase == .open {
             WindowStripView(
                 state: strip,
                 appIcon: appManager.item(withID: strip.appID)?.icon ?? NSImage(),
@@ -97,25 +87,42 @@ struct DockRootView: View {
             )
             .frame(width: strip.frame.width, height: strip.frame.height)
             .orbGlass(theme: theme, in: RoundedRectangle(cornerRadius: 22, style: .continuous), fallbackCornerRadius: 22,
-                      morphID: "windowStrip", in: glassNamespace)
+                      morphID: Self.transientGlassID, in: glassNamespace)
             .overlay(WindowStripInteractionOverlay(controller: controller))
             .position(x: strip.frame.midX, y: strip.frame.midY)
-            .transition(stripFallbackTransition)
+            .transition(transientTransition(anchor: edgeGrowAnchor))
+        } else if let label = tooltip {
+            DockTooltip(text: label.text, theme: theme, morphID: Self.transientGlassID, namespace: glassNamespace)
+                .frame(width: label.frameSize.width, height: label.frameSize.height, alignment: label.alignment)
+                .position(label.center)
+                .transition(transientTransition(anchor: label.growAnchor))
+        } else if let strip = controller.windowStrip {
+            // A droplet just beyond the icon, used when no label is showing (e.g. while closing).
+            Capsule(style: .continuous)
+                .fill(Color.primary.opacity(0.001))
+                .frame(width: strip.budFrame.width, height: strip.budFrame.height)
+                .orbGlass(theme: theme, in: Capsule(style: .continuous), fallbackCornerRadius: 6,
+                          morphID: Self.transientGlassID, in: glassNamespace)
+                .position(x: strip.budFrame.midX, y: strip.budFrame.midY)
+                .transition(.opacity)
         }
     }
 
-    /// Before macOS 26 there is no glass morph, so the strip scales out of the icon instead.
-    private var stripFallbackTransition: AnyTransition {
-        if #available(macOS 26.0, *) {
-            return .identity
-        }
-        let anchor: UnitPoint
+    private var edgeGrowAnchor: UnitPoint {
         switch settings.dockEdge {
-        case .bottom: anchor = .bottom
-        case .left: anchor = .leading
-        case .right: anchor = .trailing
+        case .bottom: return .bottom
+        case .left: return .leading
+        case .right: return .trailing
         }
-        return .scale(scale: 0.6, anchor: anchor).combined(with: .opacity)
+    }
+
+    /// With Liquid Glass the shape itself morphs, so content only cross-fades; before macOS 26
+    /// the views scale out of the Dock instead.
+    private func transientTransition(anchor: UnitPoint) -> AnyTransition {
+        if #available(macOS 26.0, *) {
+            return .opacity
+        }
+        return .scale(scale: 0.8, anchor: anchor).combined(with: .opacity)
     }
 
     // MARK: Edge Hint & Hidden Placement
@@ -154,7 +161,7 @@ struct DockRootView: View {
 
     private var tooltip: TooltipPlacement? {
         guard controller.dragState == nil,
-              controller.windowStrip == nil,
+              controller.windowStrip?.phase != .open,
               let kind = controller.hoveredSlot,
               controller.openStack != kind,
               let slot = controller.layout.slot(for: kind),
@@ -695,6 +702,8 @@ private struct TrashTileView: View {
 struct DockTooltip: View {
     let text: String
     let theme: AppearanceTheme
+    var morphID: String? = nil
+    var namespace: Namespace.ID? = nil
 
     var body: some View {
         Text(text)
@@ -703,7 +712,8 @@ struct DockTooltip: View {
             .lineLimit(1)
             .padding(.horizontal, 12)
             .frame(height: 28)
-            .orbGlass(theme: theme, in: Capsule(style: .continuous), fallbackCornerRadius: 14)
+            .orbGlass(theme: theme, in: Capsule(style: .continuous), fallbackCornerRadius: 14,
+                      morphID: morphID, in: namespace)
             .fixedSize()
     }
 }
