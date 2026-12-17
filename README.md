@@ -27,6 +27,7 @@ OrbDock 不做启动器（那是 Raycast 的事），它只管“你手边已经
 - 右键列出应用的所有窗口；按住 ⌥ 可强制退出。
 - ⌘ 点击在访达中显示，⌥ 点击隐藏应用。
 - 运行状态用图标下方的柔光表示，正在使用的应用最亮，启动中的应用会“呼吸”；静止时没有任何动画。
+- 图标下方可以有一层倒影（偏好设置 → 外观）：“镜面”是安静的浅映射，“湖面”带水波纹，点按图标时会荡开一圈涟漪。只映射图标靠近底部的一小部分，静止时同样不耗电。
 
 ## 权限
 
@@ -60,6 +61,8 @@ defaults delete com.apple.dock autohide-delay; defaults delete com.apple.dock au
 ## 从源码编译
 
 需要 macOS 14.0 及以上（推荐 macOS 26 / 27，以启用原生液态玻璃效果）、Swift 5.9 及以上。
+
+湖面倒影的水波纹着色器由 `build_app.sh` 用 Metal 工具链编译；没有装 Metal 工具链（`xcodebuild -downloadComponent MetalToolchain`）时照样能编译，湖面会退化为静止的镜面。
 
 ```bash
 # 运行单元测试

@@ -284,6 +284,12 @@ struct DockBarView: View {
         let isPressed = controller.pressedSlot == slot.kind
         let isDropTarget = controller.dropTarget == slot.kind
         let anchor = edgeAnchor(layout.edge)
+        let reflection = DockReflectionConfig(
+            style: settings.reflectionStyle,
+            edge: layout.edge,
+            band: reflectionBand(for: slot, layout: layout),
+            scale: scale
+        )
 
         switch slot.kind {
         case .app(let id):
@@ -299,7 +305,8 @@ struct DockBarView: View {
                     isPressed: isPressed,
                     isDropTarget: isDropTarget,
                     isLaunching: appManager.launchingIDs.contains(id),
-                    badge: settings.showBadges ? badges.badge(for: item) : nil
+                    badge: settings.showBadges ? badges.badge(for: item) : nil,
+                    reflection: reflection
                 )
             }
         case .trayStack:
@@ -307,7 +314,8 @@ struct DockBarView: View {
                 items: appManager.trayItems,
                 iconSize: slot.iconSize,
                 isOpen: controller.openStack == .trayStack,
-                isPressed: isPressed
+                isPressed: isPressed,
+                reflection: reflection
             )
             .scaleEffect(scale, anchor: anchor)
             .animation(.spring(response: 0.2, dampingFraction: 0.82), value: scale)
@@ -320,7 +328,8 @@ struct DockBarView: View {
                     files: files,
                     iconSize: slot.iconSize,
                     isOpen: controller.openStack == slot.kind,
-                    isPressed: isPressed
+                    isPressed: isPressed,
+                    reflection: reflection
                 )
                 .scaleEffect(scale, anchor: anchor)
                 .animation(.spring(response: 0.2, dampingFraction: 0.82), value: scale)
@@ -330,10 +339,21 @@ struct DockBarView: View {
                 isFull: files.isTrashFull,
                 iconSize: slot.iconSize,
                 isPressed: isPressed,
-                isDropTarget: isDropTarget
+                isDropTarget: isDropTarget,
+                reflection: reflection
             )
             .scaleEffect(scale, anchor: anchor)
             .animation(.spring(response: 0.2, dampingFraction: 0.82), value: scale)
+        }
+    }
+
+    /// The strip of glass between a tile and the bar's outer edge, which its reflection fills.
+    private func reflectionBand(for slot: DockSlot, layout: DockLayout) -> CGFloat {
+        let half = slot.iconSize / 2
+        switch layout.edge {
+        case .bottom: return layout.size.height - (slot.iconCenter.y + half)
+        case .left: return slot.iconCenter.x - half
+        case .right: return layout.size.width - (slot.iconCenter.x + half)
         }
     }
 
@@ -394,15 +414,14 @@ private struct AppTileView: View {
     let isDropTarget: Bool
     let isLaunching: Bool
     let badge: String?
+    let reflection: DockReflectionConfig
 
     var body: some View {
         ZStack {
-            RunningLight(state: lightState, edge: edge, iconSize: iconSize)
-                .offset(lightOffset)
-
             IconImage(image: item.icon, size: iconSize)
                 .opacity(item.isHidden ? 0.5 : 1)
                 .brightness(isPressed ? -0.22 : 0)
+                .dockReflection(reflection, tileSize: iconSize, pulse: isPressed)
                 .overlay {
                     if isDropTarget {
                         RoundedRectangle(cornerRadius: iconSize * 0.26, style: .continuous)
@@ -421,6 +440,10 @@ private struct AppTileView: View {
                 .scaleEffect(scale * (isDropTarget ? 1.12 : 1), anchor: anchor)
                 .animation(.spring(response: 0.2, dampingFraction: 0.82), value: scale)
                 .animation(.spring(response: 0.22, dampingFraction: 0.7), value: isDropTarget)
+
+            // Above the icon so the light sits on the reflection, like light on water.
+            RunningLight(state: lightState, edge: edge, iconSize: iconSize)
+                .offset(lightOffset)
         }
         .frame(width: iconSize, height: iconSize)
     }
@@ -579,6 +602,7 @@ private struct TrayStackTileView: View {
     let iconSize: CGFloat
     let isOpen: Bool
     let isPressed: Bool
+    let reflection: DockReflectionConfig
 
     private enum Cell: Identifiable {
         case icon(DockItem)
@@ -606,6 +630,7 @@ private struct TrayStackTileView: View {
         .frame(width: iconSize, height: iconSize)
         .brightness(isPressed ? -0.15 : 0)
         .animation(.easeOut(duration: 0.18), value: isOpen)
+        .dockReflection(reflection, tileSize: iconSize, contentInset: (1 - 0.9) / 2, pulse: isPressed)
     }
 
     @ViewBuilder
@@ -669,6 +694,7 @@ private struct FolderStackTileView: View {
     let iconSize: CGFloat
     let isOpen: Bool
     let isPressed: Bool
+    let reflection: DockReflectionConfig
 
     var body: some View {
         let recent = Array(files.entries(for: path).prefix(3))
@@ -688,6 +714,7 @@ private struct FolderStackTileView: View {
         .frame(width: iconSize, height: iconSize)
         .brightness(isPressed ? -0.2 : 0)
         .animation(.spring(response: 0.3, dampingFraction: 0.78), value: isOpen)
+        .dockReflection(reflection, tileSize: iconSize, pulse: isPressed)
     }
 
     private func fanAngle(_ index: Int) -> Double {
@@ -700,10 +727,12 @@ private struct TrashTileView: View {
     let iconSize: CGFloat
     let isPressed: Bool
     let isDropTarget: Bool
+    let reflection: DockReflectionConfig
 
     var body: some View {
         IconImage(image: trashIcon, size: iconSize)
             .brightness(isPressed ? -0.2 : 0)
+            .dockReflection(reflection, tileSize: iconSize, pulse: isPressed)
             .scaleEffect(isDropTarget ? 1.12 : 1)
             .animation(.spring(response: 0.22, dampingFraction: 0.7), value: isDropTarget)
     }

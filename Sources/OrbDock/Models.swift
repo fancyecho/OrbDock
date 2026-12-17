@@ -158,6 +158,23 @@ enum AppearanceTheme: String, CaseIterable, Identifiable {
     }
 }
 
+/// What the band under the icons does: nothing, a still mirror, or a lake with ripples.
+enum ReflectionStyle: String, CaseIterable, Identifiable {
+    case off = "off"
+    case mirror = "mirror"
+    case lake = "lake"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .off: return "关闭"
+        case .mirror: return "镜面"
+        case .lake: return "湖面"
+        }
+    }
+}
+
 enum HapticIntensity: String, CaseIterable, Identifiable {
     case off = "off"
     case subtle = "subtle"
@@ -249,6 +266,7 @@ final class OrbDockSettings: ObservableObject {
         static let showWindowPreviews = "orbdock.dock.showWindowPreviews"
         static let showBadges = "orbdock.dock.showBadges"
         static let softenGlassRim = "orbdock.appearance.softenGlassRim"
+        static let reflectionStyle = "orbdock.appearance.reflectionStyle"
         static let hiddenTrayIDs = "orbdock.dock.hiddenTrayIDs"
         static let restoreSystemDockOnQuit = "orbdock.restoreSystemDockOnQuit"
         static let hasCompletedOnboarding = "orbdock.dock.onboarded.v1"
@@ -289,6 +307,10 @@ final class OrbDockSettings: ObservableObject {
     /// Tones down the bright specular rim Liquid Glass draws around large shapes.
     @Published var softenGlassRim: Bool {
         didSet { defaults.set(softenGlassRim, forKey: Key.softenGlassRim) }
+    }
+
+    @Published var reflectionStyle: ReflectionStyle {
+        didSet { defaults.set(reflectionStyle.rawValue, forKey: Key.reflectionStyle) }
     }
 
     @Published var appearanceTheme: AppearanceTheme {
@@ -388,6 +410,7 @@ final class OrbDockSettings: ObservableObject {
         self.magnifyOnHover = storedBool(Key.magnifyOnHover, default: true)
         self.appearanceTheme = stored(Key.appearanceTheme, default: AppearanceTheme.systemGlass)
         self.softenGlassRim = storedBool(Key.softenGlassRim, default: true)
+        self.reflectionStyle = stored(Key.reflectionStyle, default: ReflectionStyle.lake)
         self.hapticIntensity = stored(Key.hapticIntensity, default: HapticIntensity.subtle)
         self.hotkeyOption = stored(Key.hotkeyOption, default: HotkeyOption.controlGrave)
         self.showRunningApps = storedBool(Key.showRunningApps, default: true)

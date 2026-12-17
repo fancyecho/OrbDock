@@ -164,10 +164,17 @@ struct PreferencesView: View {
                 .pickerStyle(.segmented)
 
                 Toggle("柔化玻璃边缘高光", isOn: $settings.softenGlassRim)
+
+                Picker("图标倒影", selection: $settings.reflectionStyle) {
+                    ForEach(ReflectionStyle.allCases) { style in
+                        Text(style.displayName).tag(style)
+                    }
+                }
+                .pickerStyle(.segmented)
             } header: {
                 Text("位置与外观")
             } footer: {
-                Text("应用太多放不下时，图标会像原生 Dock 一样自动缩小。")
+                Text("应用太多放不下时，图标会像原生 Dock 一样自动缩小。湖面倒影带水波纹，点按图标时会荡开涟漪；Dock 在屏幕左右两侧时倒影以镜面显示。")
             }
 
             Section {

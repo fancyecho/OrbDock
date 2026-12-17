@@ -34,6 +34,17 @@ cp "${BIN_PATH}" "${MACOS_DIR}/${APP_NAME}"
 chmod +x "${MACOS_DIR}/${APP_NAME}"
 iconutil -c icns "${ICONSET_DIR}" -o "${RESOURCES_DIR}/AppIcon.icns"
 
+# The lake reflection's ripple shader. Without the Metal toolchain the app still builds and the
+# lake simply settles into a still mirror.
+echo "Compiling shaders..."
+SHADER_AIR="${PROJECT_DIR}/.build/OrbDockShaders.air"
+if xcrun metal -mmacosx-version-min=14.0 -c "${PROJECT_DIR}/Shaders/OrbDockShaders.metal" -o "${SHADER_AIR}" \
+    && xcrun metallib "${SHADER_AIR}" -o "${RESOURCES_DIR}/OrbDockShaders.metallib"; then
+    echo "Shaders compiled."
+else
+    echo "warning: Metal toolchain unavailable (xcodebuild -downloadComponent MetalToolchain); the lake reflection will be a still mirror." >&2
+fi
+
 cat > "${CONTENTS_DIR}/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
