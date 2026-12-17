@@ -204,6 +204,10 @@ final class FileStackManager: ObservableObject {
         return icon(for: entry)
     }
 
+    func hasThumbnail(for entry: FileEntry) -> Bool {
+        thumbnails[entry.url] != nil
+    }
+
     private func requestThumbnail(for entry: FileEntry, pointSize: CGFloat) {
         guard !entry.isDirectory, !requestedThumbnails.contains(entry.url) else { return }
         requestedThumbnails.insert(entry.url)

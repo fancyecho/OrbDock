@@ -194,6 +194,63 @@ struct StackGrid<Item: Identifiable, Cell: View, Menu: View>: View {
     }
 }
 
+/// How many rows a stack panel shows before it scrolls. The fraction leaves a peek of the next
+/// row so the panel reads as scrollable.
+enum StackPanelRows {
+    static let visible: CGFloat = 3.45
+
+    static func count(items: Int, columns: Int) -> Int {
+        max(1, Int(ceil(Double(max(items, 1)) / Double(max(columns, 1)))))
+    }
+
+    static func overflows(items: Int, columns: Int) -> Bool {
+        CGFloat(count(items: items, columns: columns)) > visible
+    }
+}
+
+/// Fades the bottom of a scrolling stack grid into the glass instead of cutting the peeking row
+/// off with a hard edge. Scroll content needs `height` of bottom padding so its last row can
+/// scroll clear of the fade.
+private struct OverflowFade: ViewModifier {
+    static let height: CGFloat = 24
+    let isActive: Bool
+
+    func body(content: Content) -> some View {
+        if isActive {
+            content.mask {
+                VStack(spacing: 0) {
+                    Rectangle()
+                    LinearGradient(colors: [.black, .black.opacity(0)], startPoint: .top, endPoint: .bottom)
+                        .frame(height: Self.height)
+                }
+            }
+        } else {
+            content
+        }
+    }
+}
+
+/// File names rarely contain spaces ("IMG_20231015_123456.JPG"), so a label that needs a second
+/// line would break wherever the width runs out ("IMG_2865.PN" / "G"). A zero-width space after
+/// each separator gives the line breaker a sensible place to break instead.
+enum FileLabel {
+    static func wrappable(_ name: String) -> String {
+        let scalars = Array(name.unicodeScalars)
+        // The extension stays attached to the name: "大题十八" / "年.md", never "年." / "md".
+        let extensionDot = scalars.lastIndex(of: ".")
+        var result = String.UnicodeScalarView()
+        for (index, scalar) in scalars.enumerated() {
+            result.append(scalar)
+            let isSeparator = scalar == "_" || scalar == "-" || (scalar == "." && index != extensionDot)
+            // Never break off a leading dot (".gitignore") or after the last character.
+            if isSeparator, index > 0, index < scalars.count - 1 {
+                result.append("\u{200B}")
+            }
+        }
+        return String(result)
+    }
+}
+
 /// Compact header action for the stack panels.
 private struct PanelHeaderButton: View {
     let title: String?
@@ -235,21 +292,23 @@ struct FolderStackView: View {
     let onOpenFolder: () -> Void
 
     static let columns = 4
-    static let cellSize = CGSize(width: 94, height: 100)
+    static let cellSize = CGSize(width: 96, height: 100)
+    /// Wide enough for a camera file name ("IMG_2877.HEIC") on one line.
+    static let labelWidth: CGFloat = 88
     private static let headerHeight: CGFloat = 46
     private static let padding: CGFloat = 12
 
     static func preferredSize(entryCount: Int) -> CGSize {
         let width = CGFloat(columns) * cellSize.width + padding * 2
-        let rows = CGFloat(max(1, Int(ceil(Double(max(entryCount, 1)) / Double(columns)))))
-        // Past three rows, show a peek of the fourth so it reads as scrollable.
-        let visibleRows = min(rows, 3.45)
+        let rows = CGFloat(StackPanelRows.count(items: entryCount, columns: columns))
+        let visibleRows = min(rows, StackPanelRows.visible)
         return CGSize(width: width, height: headerHeight + visibleRows * cellSize.height + padding)
     }
 
     var body: some View {
         let entries = files.entries(for: folder.path)
         let size = Self.preferredSize(entryCount: entries.count)
+        let overflows = StackPanelRows.overflows(items: entries.count, columns: Self.columns)
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 IconImage(image: files.folderIcon(for: folder.path), size: 18)
@@ -286,8 +345,9 @@ struct FolderStackView: View {
                         }
                     )
                     .padding(.horizontal, Self.padding)
-                    .padding(.bottom, Self.padding)
+                    .padding(.bottom, overflows ? OverflowFade.height : Self.padding)
                 }
+                .modifier(OverflowFade(isActive: overflows))
             }
         }
         .frame(width: size.width, height: size.height)
@@ -303,15 +363,23 @@ private struct FileCell: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            IconImage(image: files.preview(for: entry, pointSize: 56), size: 56)
-                .shadow(color: .black.opacity(0.12), radius: 3, y: 1.5)
-            Text(entry.name)
-                .font(.system(size: 11, weight: isHovered ? .semibold : .medium))
-                .foregroundStyle(.primary)
+            ZStack {
+                // Keyed on whether the Quick Look thumbnail has arrived, so it fades in over the
+                // generic icon instead of popping.
+                IconImage(image: files.preview(for: entry, pointSize: 56), size: 56)
+                    .shadow(color: .black.opacity(0.12), radius: 3, y: 1.5)
+                    .id(files.hasThumbnail(for: entry))
+                    .transition(.opacity.animation(.easeOut(duration: 0.2)))
+            }
+            .frame(width: 56, height: 56)
+            // A constant weight: bolding on hover re-wraps two-line names under the pointer.
+            Text(FileLabel.wrappable(entry.name))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.primary.opacity(isHovered ? 1 : 0.88))
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
                 .truncationMode(.middle)
-                .frame(width: FolderStackView.cellSize.width - 12, height: 28, alignment: .top)
+                .frame(width: FolderStackView.labelWidth, height: 28, alignment: .top)
         }
         .onDrag {
             NSItemProvider(contentsOf: entry.url) ?? NSItemProvider()
@@ -350,8 +418,8 @@ struct TrayStackView: View {
     static func preferredSize(itemCount: Int, showsHint: Bool) -> CGSize {
         let columns = columnCount(for: itemCount)
         let width = max(CGFloat(columns) * cellSize.width + padding * 2, minimumWidth)
-        let rows = CGFloat(max(1, Int(ceil(Double(max(itemCount, 1)) / Double(maxColumns)))))
-        let visibleRows = min(rows, 3.45)
+        let rows = CGFloat(StackPanelRows.count(items: itemCount, columns: maxColumns))
+        let visibleRows = min(rows, StackPanelRows.visible)
         return CGSize(
             width: width,
             height: headerHeight + visibleRows * cellSize.height + padding + (showsHint ? hintHeight : 0)
@@ -361,6 +429,7 @@ struct TrayStackView: View {
     var body: some View {
         let items = appManager.trayItems
         let size = Self.preferredSize(itemCount: items.count, showsHint: showsHint)
+        let overflows = StackPanelRows.overflows(items: items.count, columns: Self.maxColumns)
 
         VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -406,7 +475,9 @@ struct TrayStackView: View {
                     )
                     .frame(maxWidth: .infinity)
                     .padding(.horizontal, Self.padding)
+                    .padding(.bottom, overflows ? OverflowFade.height : 0)
                 }
+                .modifier(OverflowFade(isActive: overflows))
             }
 
             if showsHint {
@@ -435,7 +506,7 @@ private struct TrayCell: View {
             IconImage(image: item.icon, size: 40)
                 .shadow(color: .black.opacity(0.14), radius: 3, y: 1.5)
             Text(item.name)
-                .font(.system(size: 11, weight: isHovered ? .semibold : .medium))
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.primary.opacity(isHovered ? 1 : 0.85))
                 .lineLimit(1)
                 .truncationMode(.tail)

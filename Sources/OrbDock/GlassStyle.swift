@@ -73,10 +73,13 @@ struct OrbGlassModifier<S: InsettableShape>: ViewModifier {
     /// Liquid Glass offers no control over its specular strength, so a hairline of shade along
     /// the inside of the edge — strongest at the top, where the highlight is brightest — takes
     /// the glare off without hiding the glass.
+    ///
+    /// It must stay no wider than the highlight itself: anything wider reads as a grey outline,
+    /// which on a panel the size of a stack looks like a thick frame.
     private var rimSoftener: some View {
         let isDark = colorScheme == .dark || theme == .darkGlass
-        let top = isDark ? 0.30 : 0.11
-        let bottom = isDark ? 0.14 : 0.05
+        let top = isDark ? 0.26 : 0.07
+        let bottom = isDark ? 0.10 : 0.02
         return shape
             .strokeBorder(
                 LinearGradient(
@@ -84,7 +87,7 @@ struct OrbGlassModifier<S: InsettableShape>: ViewModifier {
                     startPoint: .top,
                     endPoint: .bottom
                 ),
-                lineWidth: 1.6
+                lineWidth: 0.8
             )
             .allowsHitTesting(false)
     }
