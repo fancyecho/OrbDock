@@ -1,22 +1,25 @@
 #!/usr/bin/env swift
 //
-//  generate_icon.swift — OrbDock "Amethyst Orbit" app icon
+//  generate_icon.swift — OrbDock "Edge Light" app icon
 //
 //  Concept
 //  -------
-//  Architectural light-porcelain macOS squircle cradling a sculpted smoky-amethyst
-//  optical-glass orbital ring (the radial launcher), opened at 1:30 by a single
-//  luminous twilight-iris crystal orb (the floating OrbDock dot).
+//  A night-indigo squircle. Along its lower edge rests one slim pane of liquid
+//  glass — the Dock — holding three orbs of cold light. The middle orb is the
+//  app in use and glows brightest; the light it gives off washes up the
+//  squircle like a screen lit from its edge. Nothing else.
 //
 //  Technique
 //  ---------
-//  Every pixel is shaded procedurally from signed-distance fields:
-//  - Cool-warm studio porcelain squircle with crisp outer edge & inner top bevel
-//  - Directional glass contact shadow + focused violet caustic on the porcelain floor
-//  - Optical amethyst glass torus: refracted porcelain core, Beer-Lambert / TIR depth
-//    band, softbox Fresnel sheen, secondary internal bounce, and orb-to-tip light spill
-//  - Deep twilight-iris crystal sphere with pearlescent internal caustic heart
-//  - Per-size native supersampling with optical-size tuning for 16px–64px sharpness
+//  Every pixel is shaded from signed-distance fields:
+//  - Indigo squircle with a cool edge-light wash rising from the Dock
+//  - Glass pane: refracted backdrop, bevel-normal Fresnel rim, top specular
+//    hairline, soft contact shadow
+//  - Light orbs: pearl core, cyan body, additive bloom over glass and backdrop
+//  - Per-size supersampling plus optical-size tuning so 16–32 px stay crisp
+//
+//  The layered Icon Composer source for macOS 26+ lives in Resources/AppIcon.icon
+//  and uses the same geometry and palette.
 //
 //  Usage:  generate_icon <output.iconset> [preview.png]
 //
@@ -36,16 +39,14 @@ typealias Vec3 = SIMD3<Double>
     return t * t * (3 - 2 * t)
 }
 @inline(__always) func mix(_ a: Vec3, _ b: Vec3, _ t: Double) -> Vec3 { a + (b - a) * t }
-@inline(__always) func dot3(_ a: Vec3, _ b: Vec3) -> Double { (a * b).sum() }
-@inline(__always) func normalize3(_ v: Vec3) -> Vec3 { v / sqrt(dot3(v, v)) }
 @inline(__always) func hex(_ v: UInt32) -> Vec3 {
     Vec3(Double((v >> 16) & 0xFF), Double((v >> 8) & 0xFF), Double(v & 0xFF)) / 255
 }
-/// Soft optical shoulder so specular peaks never clip harshly.
+/// Soft shoulder so highlights roll off instead of clipping.
 @inline(__always) func shoulder(_ v: Double) -> Double {
-    v <= 0.90 ? max(v, 0) : 0.90 + 0.10 * (1 - exp(-(v - 0.90) / 0.10))
+    v <= 0.88 ? max(v, 0) : 0.88 + 0.12 * (1 - exp(-(v - 0.88) / 0.12))
 }
-/// Deterministic per-pixel hash for smooth gradient dithering.
+/// Deterministic per-pixel hash for gradient dithering.
 @inline(__always) func hash01(_ x: Int, _ y: Int) -> Double {
     var h = UInt32(truncatingIfNeeded: x &* 374_761_393 &+ y &* 668_265_263)
     h = (h ^ (h >> 13)) &* 1_274_126_177
@@ -53,57 +54,50 @@ typealias Vec3 = SIMD3<Double>
     return Double(h & 0xFFFF) / 65535
 }
 
-// MARK: - Palette (Editorial Porcelain + Smoked Amethyst Optical Glass)
+// MARK: - Palette
 
 enum Palette {
-    // Architectural pearl-porcelain squircle
-    static let bgTop = hex(0xFCFCFE)
-    static let bgMid = hex(0xF4F3F9)
-    static let bgBottom = hex(0xE7E5F0)
-    static let bgLavenderAir = hex(0xDED8F5)
+    static let skyTop = hex(0x090C22)       // ink indigo
+    static let skyMid = hex(0x10173F)
+    static let skyLow = hex(0x0B1033)
+    static let washBlue = hex(0x2C4FD8)     // broad edge-light wash, restrained
+    static let washCyan = hex(0x46D2FF)     // tight glow right above the Dock
 
-    // Editorial Smoked Amethyst optical glass ring (restrained luxury saturation)
-    static let glassDeep = hex(0x211442)      // twilight plum-obsidian optical thickness / TIR
-    static let glassBody = hex(0x52399E)      // refined smoky royal amethyst
-    static let glassMid = hex(0x785EC9)       // soft lilac-amethyst refraction
-    static let glassCaustic = hex(0xC2B2FF)   // translucent orchid internal transmission
-    static let glassSpecTint = hex(0xFAF7FF)  // silky studio pearl reflection
+    static let glassTint = hex(0xBFD8FF)
+    static let glassRim = hex(0xEAF4FF)
+    static let shadow = hex(0x03051A)
 
-    // Subtle directional glass shadow & caustic on porcelain floor
-    static let shadowPlum = hex(0x251A48)
-    static let floorCaustic = hex(0xA692F2)
-
-    // Luminous Twilight-Iris Crystal Orb (focal gem anchor)
-    static let orbDeep = hex(0x201259)        // deep royal indigo-violet limb
-    static let orbMid = hex(0x5B3CD4)         // rich iris-amethyst midtone
-    static let orbCore = hex(0xEFE8FF)        // silky pearlescent internal focal caustic
-    static let orbGlow = hex(0x7B5CF0)        // subtle bounce light onto ring tips
-    static let orbRim = hex(0xDCD0FF)         // crisp translucent lilac rim
+    static let orbCore = hex(0xF4FEFF)
+    static let orbBody = hex(0x7FE6FF)
+    static let orbBloom = hex(0x1E9BFF)
+    static let orbIdle = hex(0x6FA8FF)
 }
 
-// MARK: - Geometry (canonical 1024 × 1024 canvas, origin at centre, y up)
+// MARK: - Geometry (1024 × 1024 canvas, origin at centre, y up)
 
 struct Geometry {
-    let body = 412.0             // half of Apple's 824 px icon body on a 1024 canvas
-    let exponent = 5.0           // superellipse ≈ Apple continuous-corner squircle
-    let ringRadius = 216.0
-    let orbAngle = Double.pi / 4 // orb sits at 1:30 o'clock
-    let tube: Double             // half thickness of the glass ring
-    let orbRadius: Double
-    let gapHalfAngle: Double
-    let orbX: Double
+    let body = 412.0              // half of the 824 px macOS icon body
+    let exponent = 5.0            // superellipse ≈ continuous-corner squircle
+    let barCenterY: Double
+    let barHalfW: Double
+    let barHalfH: Double
+    let barRadius: Double
     let orbY: Double
-    let tiny: Double             // 0 … 1 optical-size factor for tiny icons
+    let orbSpacing: Double
+    let orbRadius: Double
+    let idleOrbRadius: Double
+    let tiny: Double              // 0 … 1 optical-size factor for small renders
 
     init(pixelSize: Int) {
         tiny = smoothstep(64, 16, Double(pixelSize))
-        tube = 46 + 17 * tiny
-        orbRadius = 75 + 13 * tiny
-        let clearance = 28 + 10 * tiny
-        let chord = orbRadius + clearance + tube
-        gapHalfAngle = 2 * asin(min(1, chord / (2 * ringRadius)))
-        orbX = ringRadius * cos(orbAngle)
-        orbY = ringRadius * sin(orbAngle)
+        barHalfW = 296 + 14 * tiny
+        barHalfH = 62 + 26 * tiny
+        barRadius = barHalfH * 0.94
+        barCenterY = -206 + 10 * tiny
+        orbY = barCenterY
+        orbSpacing = 156 - 4 * tiny
+        orbRadius = 30 + 22 * tiny
+        idleOrbRadius = 20 + 18 * tiny
     }
 }
 
@@ -112,14 +106,6 @@ struct Geometry {
 struct Renderer {
     let g: Geometry
     let aa: Double
-    let light = normalize3(Vec3(-0.42, 0.74, 0.62))
-    let halfVec: Vec3
-
-    init(g: Geometry, aa: Double) {
-        self.g = g
-        self.aa = aa
-        halfVec = normalize3(light + Vec3(0, 0, 1))
-    }
 
     func squircleSD(_ x: Double, _ y: Double) -> Double {
         let n = g.exponent
@@ -131,190 +117,162 @@ struct Renderer {
         return (len - g.body) / max(grad, 1e-6)
     }
 
-    func ringOffset(_ x: Double, _ y: Double) -> (Double, Double) {
-        let rel = remainder(atan2(y, x) - g.orbAngle, 2 * Double.pi)
-        if abs(rel) >= g.gapHalfAngle {
-            let d = max(hypot(x, y), 1e-9)
-            return (x - x / d * g.ringRadius, y - y / d * g.ringRadius)
+    func barSD(_ x: Double, _ y: Double) -> Double {
+        let qx = abs(x) - g.barHalfW + g.barRadius
+        let qy = abs(y - g.barCenterY) - g.barHalfH + g.barRadius
+        return hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - g.barRadius
+    }
+
+    /// Unit vector pointing outward from the bar's nearest edge.
+    func barOutward(_ x: Double, _ y: Double) -> (Double, Double) {
+        let e = 0.75
+        let dx = barSD(x + e, y) - barSD(x - e, y)
+        let dy = barSD(x, y + e) - barSD(x, y - e)
+        let l = max(hypot(dx, dy), 1e-9)
+        return (dx / l, dy / l)
+    }
+
+    /// The indigo backdrop with the light that spills up from the Dock.
+    func backdrop(_ x: Double, _ y: Double) -> Vec3 {
+        let t = clamp01((g.body - y) / (2 * g.body))       // 0 top … 1 bottom
+        var c = t < 0.62
+            ? mix(Palette.skyTop, Palette.skyMid, smoothstep(0, 0.62, t))
+            : mix(Palette.skyMid, Palette.skyLow, smoothstep(0.62, 1, t))
+
+        // Broad blue wash, elliptical, anchored on the Dock and rising upward.
+        let wx = x / 560, wy = (y - g.barCenterY - 30) / 420
+        c = mix(c, Palette.washBlue, 0.26 * exp(-(wx * wx + wy * wy) * 1.7))
+
+        // Tight cyan glow hugging the top of the glass, strongest at the active orb.
+        let cx = x / 320, cy = (y - g.barCenterY - 60) / 140
+        c = mix(c, Palette.washCyan, 0.26 * exp(-(cx * cx + cy * cy) * 1.4))
+
+        // A soft column of light rising from the active orb, fading as it climbs.
+        let rise = max(0, y - g.barCenterY)
+        let colW = 120 + rise * 0.34
+        let col = exp(-pow(x / colW, 2)) * exp(-rise / 420) * smoothstep(0, 70, rise)
+        c = mix(c, Palette.washCyan, 0.16 * col)
+
+        // Gentle vignette into the upper corners keeps the top calm.
+        let vx = x / g.body, vy = (y - 120) / g.body
+        c *= 1 - 0.20 * smoothstep(0.55, 1.35, hypot(vx, vy))
+        return c
+    }
+
+    /// Additive light from the three orbs, used on backdrop and glass alike.
+    func orbBloom(_ x: Double, _ y: Double) -> Vec3 {
+        var light = Vec3(repeating: 0)
+        let dy = y - g.orbY
+        let d0 = hypot(x, dy)
+        light += Palette.orbBloom * (0.42 * exp(-pow(d0 / 78, 2)) + 0.16 * exp(-d0 / 110))
+        for side in [-1.0, 1.0] {
+            let d = hypot(x - side * g.orbSpacing, dy)
+            light += Palette.orbIdle * (0.10 * exp(-pow(d / 50, 2)))
         }
-        let end = g.orbAngle + (rel >= 0 ? g.gapHalfAngle : -g.gapHalfAngle)
-        return (x - g.ringRadius * cos(end), y - g.ringRadius * sin(end))
+        return light
     }
 
-    func ringSD(_ x: Double, _ y: Double) -> Double {
-        let o = ringOffset(x, y)
-        return hypot(o.0, o.1) - g.tube
+    func shadeGlass(_ x: Double, _ y: Double, _ sd: Double) -> Vec3 {
+        // Bevel profile: a quarter-round lip of width `bevel` inside the edge.
+        let bevel = 30.0
+        let inset = clamp01(-sd / bevel)
+        let slope = 1 - inset
+        let (ox, oy) = barOutward(x, y)
+        let nx = ox * slope, ny = oy * slope
+        let nz = sqrt(max(0, 1 - slope * slope))
+
+        // Refraction: the lip bends the backdrop inward.
+        let k = 34.0 * slope
+        var c = backdrop(x - nx * k, y - ny * k)
+
+        // Clear body: barely lift the backdrop so the light shows through.
+        c = mix(c, Palette.glassTint, 0.035 + 0.02 * nz)
+        c += Vec3(0.006, 0.012, 0.030)
+        // Thicker glass toward the bottom reads slightly deeper.
+        let depth = clamp01((g.barCenterY - y) / g.barHalfH)
+        c *= 1 - 0.10 * depth * nz
+
+        // Fresnel: edges reflect more, mostly the sky above.
+        let sky = smoothstep(-0.6, 0.9, ny - 0.15 * nx)
+        let fres = pow(slope, 2.6)
+        c = mix(c, mix(Palette.skyLow * 1.2, Palette.glassRim, sky), fres * 0.62)
+
+        // Specular hairline along the top lip, fainter return along the bottom.
+        let rimLine = exp(-pow((sd + 2.2) / 2.0, 2))
+        let topFacing = smoothstep(-0.1, 0.9, oy)
+        let bottomFacing = smoothstep(-0.1, 0.9, -oy)
+        let centered = exp(-pow(x / (g.barHalfW * 0.85), 2))
+        c += Palette.glassRim * rimLine * (0.70 * topFacing * (0.35 + 0.65 * centered) + 0.10 * bottomFacing + 0.03)
+
+        // Inner soft sheen across the upper half of the pane.
+        let sheenY = (y - (g.barCenterY + g.barHalfH * 0.55)) / (g.barHalfH * 0.6)
+        c += Palette.glassRim * (0.045 * exp(-sheenY * sheenY) * nz)
+        return c
     }
 
-    func background(_ x: Double, _ y: Double) -> Vec3 {
-        let t = clamp01((g.body - y) / (2 * g.body))
+    func shadeOrb(_ dx: Double, _ dy: Double, radius: Double, active: Bool) -> (Vec3, Double) {
+        let d = hypot(dx, dy)
+        let a = clamp01(0.5 - (d - radius) / aa)
+        if a <= 0 { return (Vec3(repeating: 0), 0) }
+        let s = clamp01(d / radius)
+        let nz = sqrt(max(0, 1 - s * s))
         var c: Vec3
-        if t < 0.50 {
-            c = mix(Palette.bgTop, Palette.bgMid, t / 0.50)
+        if active {
+            c = mix(Palette.orbBody, Palette.orbCore, smoothstep(0.15, 0.85, nz))
+            c = mix(c, Palette.orbBloom * 1.2, 0.45 * pow(s, 5))
         } else {
-            c = mix(Palette.bgMid, Palette.bgBottom, (t - 0.50) / 0.50)
+            c = mix(Palette.orbIdle * 0.62, Palette.orbIdle * 1.05, pow(nz, 1.5))
         }
-
-        // Clean north-west studio light wash
-        let sx = x + 160, sy = y - 200
-        c = mix(c, Vec3(1.0, 1.0, 1.0), 0.30 * exp(-(sx * sx + sy * sy) / (460 * 460)))
-
-        // Subtle atmospheric amethyst tint centered gently around the composition
-        let ax = x - 18, ay = y - 16
-        c = mix(c, Palette.bgLavenderAir, 0.14 * exp(-(ax * ax + ay * ay) / (330 * 330)))
-
-        // Delicate glow pool beneath the orb
-        let ox = x - g.orbX, oy = y - g.orbY
-        let d2 = ox * ox + oy * oy
-        c = mix(c, Palette.floorCaustic, 0.10 * exp(-d2 / (155 * 155)))
-        return c
-    }
-
-    func shadeRing(_ x: Double, _ y: Double, _ off: (Double, Double), _ dist: Double) -> Vec3 {
-        let t = min(dist / g.tube, 0.995)
-        let s = dist > 1e-9 ? t / dist : 0
-        let n = Vec3(off.0 * s, off.1 * s, sqrt(1 - t * t))
-
-        // 1) Translucent optical-glass transmission: refract light porcelain through amethyst glass
-        let k = 56.0
-        let bgRefR = background(x - n.x * k * 0.92, y - n.y * k * 0.92).x
-        let bgRefG = background(x - n.x * k,        y - n.y * k       ).y
-        let bgRefB = background(x - n.x * k * 1.10, y - n.y * k * 1.10).z
-        let bgRef = Vec3(bgRefR, bgRefG, bgRefB)
-
-        // Subtle diagonal hue shift across the ring (cool indigo-amethyst -> warmer orchid-amethyst)
-        let diag = clamp01((y * 0.55 - x * 0.45 + 310) / 620)
-        var glassColor = mix(Palette.glassDeep, Palette.glassBody, 0.45 + 0.55 * n.z)
-        glassColor = mix(glassColor, Palette.glassMid, 0.35 * diag * n.z)
-
-        // Real optical glass transmits luminous background cleanly through its center thickness
-        let centerClear = pow(n.z, 1.55)
-        var c = mix(glassColor, glassColor * 0.58 + bgRef * Palette.glassCaustic * 0.62, 0.52 * centerClear)
-
-        // Internal transmitted caustic along the light-exit side of the glass rod
-        let caustDot = clamp01(-dot3(n, Vec3(light.x, light.y, -0.32)))
-        c = mix(c, Palette.glassCaustic, 0.48 * pow(caustDot, 2.0))
-
-        // Beer-Lambert + Total Internal Reflection dark plum ring just inside the perimeter
-        let tirBand = exp(-pow((t - 0.81) / 0.10, 2))
-        c = mix(c, Palette.glassDeep, 0.62 * tirBand)
-
-        // Studio softbox Fresnel reflection (broad silky reflection instead of harsh plastic stripe)
-        let fres = 0.05 + 0.95 * pow(1 - n.z, 3.0)
-        let skyMask = smoothstep(-0.22, 0.92, n.y * 0.82 - n.x * 0.45)
-        let env = mix(Palette.glassDeep * 0.85, Palette.glassSpecTint, skyMask)
-        c = mix(c, env, fres * 0.76)
-
-        // Crisp liquid-glass edge line facing the studio light
-        let lxy = hypot(light.x, light.y)
-        let facing = t > 1e-6 ? (n.x * light.x + n.y * light.y) / (t * lxy) : 0
-        let rim = smoothstep(0.85, 0.988, t)
-        c += Palette.glassSpecTint * (rim * (0.06 + 0.52 * max(0, facing)))
-
-        // Refined optical specular (crisp pin-sharp ridge + silky broad sheen)
-        let ndh = max(0, dot3(n, halfVec))
-        c += Vec3(repeating: 1) * (pow(ndh, 130) * 0.92 + pow(ndh, 22) * 0.12)
-
-        // Subtle violet-iris light bounced from the orb onto the two open rounded glass tips
-        let p = Vec3(x, y, n.z * g.tube)
-        let toOrb = Vec3(g.orbX, g.orbY, 18) - p
-        let dOrb = sqrt(dot3(toOrb, toOrb))
-        let lo = toOrb / dOrb
-        let fall = 1 / (1 + pow(dOrb / 140, 2))
-        let ho = normalize3(lo + Vec3(0, 0, 1))
-        c += Palette.orbGlow * (max(0, dot3(n, lo)) * fall * 0.42)
-        c += Palette.orbRim * (pow(max(0, dot3(n, ho)), 32) * fall * 0.65)
-
-        return c
-    }
-
-    func shadeOrb(_ dx: Double, _ dy: Double, _ d: Double) -> Vec3 {
-        let s = min(d / g.orbRadius, 0.995)
-        let scale = d > 1e-9 ? s / d : 0
-        let n = Vec3(dx * scale, dy * scale, sqrt(1 - s * s))
-
-        // Deep twilight-indigo-violet jewel body
-        var c = mix(Palette.orbDeep, Palette.orbMid, smoothstep(0.06, 0.90, n.z))
-
-        // Silky internal focused caustic shifted smoothly toward the lower-right exit lens
-        let cx = n.x - 0.24, cy = n.y + 0.26
-        c = mix(c, Palette.orbCore, exp(-(cx * cx + cy * cy) / 0.22) * 0.72)
-
-        // Deep refractive crystal band just inside the rim
-        let limbBand = exp(-pow((s - 0.85) / 0.09, 2))
-        c = mix(c, Palette.orbDeep, 0.44 * limbBand)
-
-        // Silky Fresnel limb catching upper-left studio light
-        let sky = smoothstep(-0.20, 0.92, n.y * 0.76 - n.x * 0.50)
-        c += Palette.orbRim * (pow(1 - n.z, 2.8) * (0.24 + 0.48 * sky))
-
-        // Refined softbox highlight + crisp tiny pinpoint glint
-        let ndh = max(0, dot3(n, halfVec))
-        c += Vec3(repeating: 1) * (pow(ndh, 190) * 1.15 + pow(ndh, 24) * 0.14)
-        return c
+        // Small glint up-left.
+        let gx = dx / radius + 0.32, gy = dy / radius - 0.36
+        c += Vec3(repeating: 1) * (active ? 0.30 : 0.18) * exp(-(gx * gx + gy * gy) / 0.06)
+        return (c, a)
     }
 
     /// Returns premultiplied RGBA.
     func shade(_ x: Double, _ y: Double) -> SIMD4<Double> {
         let sd = squircleSD(x, y)
         let bodyA = clamp01(0.5 - sd / aa)
-        let shadowA = 0.17 * (1 - smoothstep(-10, 24, squircleSD(x, y + 10)))
-            + 0.08 * (1 - smoothstep(-18, 56, squircleSD(x, y + 18)))
+        let dropA = 0.20 * (1 - smoothstep(-12, 26, squircleSD(x, y + 12)))
+            + 0.10 * (1 - smoothstep(-20, 60, squircleSD(x, y + 22)))
         if bodyA <= 0 {
-            let sc = Palette.shadowPlum * 0.38
-            let sa = min(shadowA, 1)
-            return SIMD4(sc.x * sa, sc.y * sa, sc.z * sa, sa)
+            let sc = Palette.shadow
+            return SIMD4(sc.x * dropA, sc.y * dropA, sc.z * dropA, dropA)
         }
 
-        var c = background(x, y)
+        var c = backdrop(x, y)
 
-        // 1) Crisp, architectural contact shadow + subtle violet transmitted caustic under the glass ring
-        let rs = ringSD(x - 8, y + 16)
-        let ringShadowMask = 1 - smoothstep(-14, 34, rs)
-        c = mix(c, Palette.shadowPlum, 0.18 * ringShadowMask)
-        // Focused luminous amethyst caustic transmitted right through the glass center
-        let causticMask = exp(-pow((rs + 14) / 22, 2))
-        c = mix(c, Palette.floorCaustic, 0.20 * causticMask)
+        // Contact shadow under the glass pane.
+        let shadowSD = barSD(x, y + 18)
+        c = mix(c, Palette.shadow, 0.40 * (1 - smoothstep(-24, 46, shadowSD)))
 
-        // 2) Subtle floating shadow + focused violet light pool beneath the orb
-        let odxS = x - (g.orbX + 8), odyS = y - (g.orbY - 18)
-        let odS = hypot(odxS, odyS) - g.orbRadius * 0.88
-        let orbShadowMask = 1 - smoothstep(-12, 34, odS)
-        c = mix(c, Palette.shadowPlum, 0.21 * orbShadowMask)
-        let orbCaustic = exp(-pow((odS + 16) / 22, 2))
-        c = mix(c, Palette.floorCaustic, 0.20 * orbCaustic)
+        // Glass pane.
+        let bsd = barSD(x, y)
+        let barA = clamp01(0.5 - bsd / aa)
+        if barA > 0 { c = mix(c, shadeGlass(x, y, bsd), barA) }
 
-        // 3) Sculpted Smoked-Amethyst Optical Glass Ring
-        let off = ringOffset(x, y)
-        let dist = hypot(off.0, off.1)
-        let ringA = clamp01(0.5 - (dist - g.tube) / aa)
-        if ringA > 0 { c = mix(c, shadeRing(x, y, off, dist), ringA) }
+        // Orb light spills over glass and backdrop.
+        c += orbBloom(x, y)
 
-        // 4) Luminous Twilight-Iris Crystal Orb
-        let dx = x - g.orbX, dy = y - g.orbY
-        let dO = hypot(dx, dy)
-        let orbA = clamp01(0.5 - (dO - g.orbRadius) / aa)
-        if orbA > 0 { c = mix(c, shadeOrb(dx, dy, dO), orbA) }
+        // Orbs.
+        let (ac, aA) = shadeOrb(x, y - g.orbY, radius: g.orbRadius, active: true)
+        c = mix(c, ac, aA)
+        for side in [-1.0, 1.0] {
+            let (ic, iA) = shadeOrb(x - side * g.orbSpacing, y - g.orbY, radius: g.idleOrbRadius, active: false)
+            c = mix(c, ic, iA)
+        }
 
-        // Delicate ambient violet bloom immediately around the orb
-        let halo = max(0, dO - g.orbRadius)
-        c = mix(c, Palette.orbGlow, 0.09 * exp(-halo / 20) * (1 - orbA))
-
-        // 5) Porcelain squircle framing: crisp outer cool-slate hairline + inner top highlight bevel
+        // Squircle edge: faint lit rim on top, darker hairline all round.
         let inside = max(0, -sd)
         let top = 0.5 + 0.5 * (y / g.body)
-        let outerEdge = exp(-inside / max(2.2, aa * 1.1))
-        c = mix(c, hex(0xBCB8D0), outerEdge * (0.34 - 0.15 * top) * (1 - 0.35 * g.tiny))
-        let innerBevel = exp(-pow((inside - max(3.5, aa * 1.6)) / max(2.4, aa * 1.1), 2))
-        c = mix(c, Vec3(1, 1, 1), innerBevel * (0.30 + 0.56 * top * top) * (1 - 0.35 * g.tiny))
+        let rim = exp(-pow((inside - max(2.4, aa * 1.2)) / max(2.0, aa), 2))
+        c += Vec3(0.55, 0.68, 1.0) * rim * (0.05 + 0.20 * top * top) * (1 - 0.4 * g.tiny)
+        c = mix(c, Palette.shadow, exp(-inside / max(1.6, aa)) * 0.45)
 
         c = Vec3(shoulder(c.x), shoulder(c.y), shoulder(c.z))
-        let a = bodyA + shadowA * (1 - bodyA)
-        let sc = Palette.shadowPlum * 0.38
-        let r = c.x * bodyA + sc.x * shadowA * (1 - bodyA)
-        let gr = c.y * bodyA + sc.y * shadowA * (1 - bodyA)
-        let b = c.z * bodyA + sc.z * shadowA * (1 - bodyA)
-        return SIMD4(r, gr, b, a)
+        let a = bodyA + dropA * (1 - bodyA)
+        let sc = Palette.shadow * dropA * (1 - bodyA)
+        return SIMD4(c.x * bodyA + sc.x, c.y * bodyA + sc.y, c.z * bodyA + sc.z, a)
     }
 }
 

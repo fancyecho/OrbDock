@@ -45,6 +45,28 @@ else
     echo "warning: Metal toolchain unavailable (xcodebuild -downloadComponent MetalToolchain); the lake reflection will be a still mirror." >&2
 fi
 
+# macOS 26+ draws the layered Liquid Glass icon from Assets.car; older systems keep
+# the full-resolution AppIcon.icns above (actool's own fallback stops at 256 px).
+ICON_COMPOSER_SRC="${PROJECT_DIR}/Resources/AppIcon.icon"
+ICON_NAME_PLIST=""
+ACTOOL_OUT="${PROJECT_DIR}/.build/actool"
+rm -rf "${ACTOOL_OUT}"
+mkdir -p "${ACTOOL_OUT}"
+if [ -d "${ICON_COMPOSER_SRC}" ] && xcrun actool "${ICON_COMPOSER_SRC}" \
+        --compile "${ACTOOL_OUT}" \
+        --platform macosx \
+        --minimum-deployment-target 14.0 \
+        --app-icon AppIcon \
+        --output-partial-info-plist "${ACTOOL_OUT}/partial.plist" > /dev/null 2>&1 \
+    && [ -f "${ACTOOL_OUT}/Assets.car" ]; then
+    echo "Compiled Liquid Glass icon (Assets.car)."
+    cp "${ACTOOL_OUT}/Assets.car" "${RESOURCES_DIR}/Assets.car"
+    ICON_NAME_PLIST="    <key>CFBundleIconName</key>
+    <string>AppIcon</string>"
+else
+    echo "warning: could not compile Resources/AppIcon.icon (needs Xcode 26+); using AppIcon.icns only." >&2
+fi
+
 cat > "${CONTENTS_DIR}/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -56,6 +78,7 @@ cat > "${CONTENTS_DIR}/Info.plist" << EOF
     <string>${APP_NAME}</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
+${ICON_NAME_PLIST}
     <key>CFBundleIdentifier</key>
     <string>com.orbdock.app</string>
     <key>CFBundleInfoDictionaryVersion</key>

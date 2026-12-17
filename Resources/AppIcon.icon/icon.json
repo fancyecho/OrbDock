@@ -1,0 +1,70 @@
+{
+  "fill" : {
+    "linear-gradient" : [
+      "srgb:0.03529,0.04706,0.13333,1.00000",
+      "srgb:0.06275,0.09020,0.24706,1.00000"
+    ]
+  },
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "glass" : false,
+          "image-name" : "orb-active.svg",
+          "name" : "orb-active"
+        },
+        {
+          "glass" : false,
+          "image-name" : "orbs-idle.svg",
+          "name" : "orbs-idle"
+        }
+      ],
+      "name" : "Light",
+      "shadow" : {
+        "kind" : "none",
+        "opacity" : 0
+      },
+      "specular" : false
+    },
+    {
+      "layers" : [
+        {
+          "glass" : true,
+          "image-name" : "dock.svg",
+          "name" : "dock"
+        }
+      ],
+      "lighting" : "individual",
+      "name" : "Dock",
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.5
+      },
+      "specular" : true,
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.6
+      }
+    },
+    {
+      "layers" : [
+        {
+          "glass" : false,
+          "image-name" : "glow.svg",
+          "name" : "glow"
+        }
+      ],
+      "name" : "Edge light",
+      "shadow" : {
+        "kind" : "none",
+        "opacity" : 0
+      },
+      "specular" : false
+    }
+  ],
+  "supported-platforms" : {
+    "squares" : [
+      "macOS"
+    ]
+  }
+}
