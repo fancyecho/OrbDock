@@ -126,6 +126,21 @@ enum LingerDuration: String, CaseIterable, Identifiable {
     }
 }
 
+/// How a folder stack's tile looks: its newest files fanned out, or the folder's own icon.
+enum FolderDisplayMode: String, CaseIterable, Identifiable {
+    case stack
+    case folder
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .stack: return "堆叠"
+        case .folder: return "文件夹"
+        }
+    }
+}
+
 enum FolderSortMode: String, CaseIterable, Identifiable {
     case dateAdded
     case dateModified
@@ -260,6 +275,7 @@ final class OrbDockSettings: ObservableObject {
         static let legacyShowDownloads = "orbdock.dock.showDownloads"
         static let folderStacks = "orbdock.dock.folderStacks"
         static let folderSortModes = "orbdock.dock.folderSortModes"
+        static let folderDisplayModes = "orbdock.dock.folderDisplayModes"
         static let trayHintShows = "orbdock.dock.trayHintShows"
         static let showTrash = "orbdock.dock.showTrash"
         static let hideOnTyping = "orbdock.dock.hideOnTyping"
@@ -346,6 +362,21 @@ final class OrbDockSettings: ObservableObject {
         FolderSortMode(rawValue: folderSortModes[path] ?? "") ?? .dateAdded
     }
 
+    @Published var folderDisplayModes: [String: String] {
+        didSet { defaults.set(folderDisplayModes, forKey: Key.folderDisplayModes) }
+    }
+
+    func displayMode(forFolder path: String) -> FolderDisplayMode {
+        FolderDisplayMode(rawValue: folderDisplayModes[path] ?? "") ?? .stack
+    }
+
+    /// Stops tracking a folder that is no longer stacked.
+    func removeFolderStack(_ path: String) {
+        folderStacks.removeAll { $0 == path }
+        folderSortModes[path] = nil
+        folderDisplayModes[path] = nil
+    }
+
     /// How many times the tray panel has shown its usage hint (it retires after a few).
     var trayHintShows: Int {
         get { defaults.integer(forKey: Key.trayHintShows) }
@@ -423,6 +454,7 @@ final class OrbDockSettings: ObservableObject {
             self.folderStacks = showDownloads ? [Self.defaultDownloadsPath].compactMap { $0 } : []
         }
         self.folderSortModes = defaults.dictionary(forKey: Key.folderSortModes) as? [String: String] ?? [:]
+        self.folderDisplayModes = defaults.dictionary(forKey: Key.folderDisplayModes) as? [String: String] ?? [:]
         self.showTrash = storedBool(Key.showTrash, default: true)
         self.hideOnTyping = storedBool(Key.hideOnTyping, default: true)
         self.showWindowPreviews = storedBool(Key.showWindowPreviews, default: true)

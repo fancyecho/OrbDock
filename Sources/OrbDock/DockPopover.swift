@@ -366,8 +366,12 @@ private struct FileCell: View {
             ZStack {
                 // Keyed on whether the Quick Look thumbnail has arrived, so it fades in over the
                 // generic icon instead of popping.
-                IconImage(image: files.preview(for: entry, pointSize: 56), size: 56)
-                    .shadow(color: .black.opacity(0.12), radius: 3, y: 1.5)
+                FilePreviewImage(
+                    image: files.preview(for: entry, pointSize: 56),
+                    size: 56,
+                    isThumbnail: files.hasThumbnail(for: entry)
+                )
+                .shadow(color: .black.opacity(0.12), radius: 3, y: 1.5)
                     .id(files.hasThumbnail(for: entry))
                     .transition(.opacity.animation(.easeOut(duration: 0.2)))
             }

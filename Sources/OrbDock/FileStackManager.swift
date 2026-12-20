@@ -14,6 +14,42 @@ struct FileEntry: Identifiable, Equatable {
     var id: URL { url }
 }
 
+/// A file that has just landed in a stacked folder — a finished download, or something moved in.
+struct FileArrival: Equatable {
+    let url: URL
+    /// Increases with every arrival, so the same file arriving twice still animates twice.
+    let serial: Int
+    let date: Date
+
+    /// Only a just-landed file drops in; one that merely reappears later (the stack switching
+    /// back from folder view, say) just shows.
+    func isLanding(_ url: URL, now: Date = Date()) -> Bool {
+        url == self.url && now.timeIntervalSince(date) < 1.5
+    }
+}
+
+/// Decides which new entries count as an arrival worth animating.
+enum FileArrivalDetector {
+    /// Downloads still in progress: they arrive when they are renamed to their final name.
+    static let inProgressExtensions: Set<String> = ["download", "crdownload", "part", "partial", "opdownload"]
+    /// Older than this and it is not news (a folder catching up after the Mac woke, say).
+    static let freshness: TimeInterval = 120
+
+    /// The newest entry that was not in the previous listing. Nothing arrives on a folder's first
+    /// read, so opening a stack never replays what was already there.
+    static func arrival(previous: [FileEntry]?, current: [FileEntry], now: Date) -> FileEntry? {
+        guard let previous else { return nil }
+        let known = Set(previous.map(\.url))
+        return current
+            .filter { entry in
+                !known.contains(entry.url)
+                    && !inProgressExtensions.contains(entry.url.pathExtension.lowercased())
+                    && now.timeIntervalSince(entry.addedDate) < freshness
+            }
+            .max { $0.addedDate < $1.addedDate }
+    }
+}
+
 /// A folder kept in the Dock as a stack (Downloads by default, like the native Dock).
 struct FolderStack: Equatable {
     let path: String
@@ -41,6 +77,8 @@ final class FileStackManager: ObservableObject {
     @Published private(set) var contents: [String: [FileEntry]] = [:]
     @Published private(set) var isTrashFull: Bool = false
     @Published private(set) var thumbnails: [URL: NSImage] = [:]
+    /// The latest arrival in each folder, for the stack tile's drop-in animation.
+    @Published private(set) var arrivals: [String: FileArrival] = [:]
 
     let trashURL: URL? = FileManager.default.urls(for: .trashDirectory, in: .userDomainMask).first
 
@@ -51,6 +89,7 @@ final class FileStackManager: ObservableObject {
     private var isActive = false
     private var iconCache: [URL: NSImage] = [:]
     private var requestedThumbnails = Set<URL>()
+    private var arrivalSerial = 0
     private var trashKnownFull = false
     private var lastTrashProbe: Date = .distantPast
     private static let trashProbeInterval: TimeInterval = 3
@@ -85,6 +124,10 @@ final class FileStackManager: ObservableObject {
         contents[path] ?? []
     }
 
+    func arrival(for path: String) -> FileArrival? {
+        arrivals[path]
+    }
+
     // MARK: - Reading Folders
 
     func refresh(folderAt path: String) {
@@ -93,8 +136,12 @@ final class FileStackManager: ObservableObject {
             let entries = Self.recentEntries(in: folder.url, sortedBy: folder.sortMode, limit: Self.stackLimit)
             DispatchQueue.main.async {
                 guard let self, self.folders.contains(where: { $0.path == path }) else { return }
-                if self.contents[path] != entries {
-                    self.contents[path] = entries
+                let previous = self.contents[path]
+                guard previous != entries else { return }
+                self.contents[path] = entries
+                if let arrived = FileArrivalDetector.arrival(previous: previous, current: entries, now: Date()) {
+                    self.arrivalSerial += 1
+                    self.arrivals[path] = FileArrival(url: arrived.url, serial: self.arrivalSerial, date: Date())
                 }
             }
         }
@@ -141,6 +188,7 @@ final class FileStackManager: ObservableObject {
             source.cancel()
             watchers[path] = nil
             contents[path] = nil
+            arrivals[path] = nil
         }
         for folder in folders where watchers[folder.path] == nil {
             startWatching(folder.path)

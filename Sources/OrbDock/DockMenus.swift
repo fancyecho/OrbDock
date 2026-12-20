@@ -124,10 +124,22 @@ enum DockMenus {
         sort.submenu = sortMenu
         menu.addItem(sort)
 
+        let display = NSMenuItem(title: "显示为", action: nil, keyEquivalent: "")
+        let displayMenu = NSMenu()
+        let currentDisplay = settings.displayMode(forFolder: path)
+        for mode in FolderDisplayMode.allCases {
+            let entry = ClosureMenuItem(title: mode.displayName) {
+                settings.folderDisplayModes[path] = mode.rawValue
+            }
+            entry.state = mode == currentDisplay ? .on : .off
+            displayMenu.addItem(entry)
+        }
+        display.submenu = displayMenu
+        menu.addItem(display)
+
         menu.addItem(.separator())
         menu.addItem(ClosureMenuItem(title: "从 Dock 中移除") {
-            settings.folderStacks.removeAll { $0 == path }
-            settings.folderSortModes[path] = nil
+            settings.removeFolderStack(path)
         })
         return menu
     }

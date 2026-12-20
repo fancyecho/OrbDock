@@ -47,7 +47,6 @@ enum DockPanelMetrics {
     static let interiorAllowanceBottom: CGFloat = 250
     static let interiorAllowanceSide: CGFloat = 290
     static let barInsetFromScreenEnds: CGFloat = 24
-    static let hiddenTravelExtra: CGFloat = 18
     static let keepZoneInterior: CGFloat = 44
     static let keepZoneAlong: CGFloat = 32
     static let triggerSpanMargin: CGFloat = 140

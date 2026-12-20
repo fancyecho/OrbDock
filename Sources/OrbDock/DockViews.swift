@@ -27,30 +27,31 @@ struct DockRootView: View {
         ZStack(alignment: .topLeading) {
             Color.clear
 
-            if showsEdgeHint {
-                EdgeHintView(edge: layout.edge, theme: settings.appearanceTheme)
-                    .position(edgeHintCenter(bar: bar, panel: panel, edge: layout.edge))
-                    .transition(.opacity)
-            }
+            // The strip hands over to the bar's glass drop as the Dock reveals, and takes back
+            // over once the glass has drawn itself back in.
+            EdgeHintView(edge: layout.edge, theme: settings.appearanceTheme)
+                .position(EdgeHintGeometry.center(bar: bar, panel: panel, edge: layout.edge))
+                .opacity(showsEdgeHint ? 1 : 0)
+                .animation(showsEdgeHint ? .easeOut(duration: 0.16).delay(0.14) : .easeOut(duration: 0.08), value: showsEdgeHint)
+                .allowsHitTesting(false)
 
             ZStack(alignment: .topLeading) {
-                // The bar sits alone in its container: transient glass (labels, window strips)
-                // must never merge with it, or the bar's whole shape re-renders and flashes.
-                OrbGlassGroup {
-                    DockBarView(controller: controller, settings: settings, appManager: appManager, files: files, badges: badges)
-                        .frame(width: bar.width, height: bar.height)
-                        .position(x: bar.midX, y: bar.midY)
-                        .frame(width: panel.width, height: panel.height, alignment: .topLeading)
-                }
+                // The bar keeps its glass in a container of its own (see DockBarView): transient
+                // glass (labels, window strips) must never merge with it, or the bar's whole shape
+                // re-renders and flashes. It animates its own reveal (DockEmerge), so it is never
+                // moved or faded here.
+                DockBarView(controller: controller, settings: settings, appManager: appManager, files: files, badges: badges)
+                    .frame(width: bar.width, height: bar.height)
+                    .position(x: bar.midX, y: bar.midY)
+                    .frame(width: panel.width, height: panel.height, alignment: .topLeading)
 
                 // One transient glass shape that morphs between label, droplet and window strip.
                 OrbGlassGroup {
                     transientGlass
                         .frame(width: panel.width, height: panel.height, alignment: .topLeading)
                 }
+                .opacity(controller.isShown ? 1 : 0)
             }
-            .offset(controller.isShown ? .zero : hiddenOffset(bar: bar, edge: layout.edge))
-            .opacity(controller.isShown ? 1 : 0)
             .allowsHitTesting(controller.isShown)
 
             if let drag = controller.dragState {
@@ -66,7 +67,6 @@ struct DockRootView: View {
         }
         .frame(width: panel.width, height: panel.height, alignment: .topLeading)
         .animation(.spring(response: 0.3, dampingFraction: 0.86), value: layout)
-        .animation(.easeOut(duration: 0.2), value: showsEdgeHint)
         .applyOrbColorScheme(settings.appearanceTheme)
     }
 
@@ -125,28 +125,10 @@ struct DockRootView: View {
         return .scale(scale: 0.8, anchor: anchor).combined(with: .opacity)
     }
 
-    // MARK: Edge Hint & Hidden Placement
+    // MARK: Edge Hint
 
     private var showsEdgeHint: Bool {
         settings.showEdgeHint && !controller.isShown && settings.visibilityPolicy != .alwaysShow
-    }
-
-    private func edgeHintCenter(bar: CGRect, panel: CGSize, edge: DockEdge) -> CGPoint {
-        switch edge {
-        case .bottom: return CGPoint(x: bar.midX, y: panel.height - 3.5)
-        case .left: return CGPoint(x: 3.5, y: bar.midY)
-        case .right: return CGPoint(x: panel.width - 3.5, y: bar.midY)
-        }
-    }
-
-    private func hiddenOffset(bar: CGRect, edge: DockEdge) -> CGSize {
-        let travel = (edge.isVertical ? bar.width : bar.height)
-            + DockLayoutMetrics.edgeGap + DockPanelMetrics.hiddenTravelExtra
-        switch edge {
-        case .bottom: return CGSize(width: 0, height: travel)
-        case .left: return CGSize(width: -travel, height: 0)
-        case .right: return CGSize(width: travel, height: 0)
-        }
     }
 
     // MARK: Tooltip
@@ -239,23 +221,64 @@ struct DockBarView: View {
 
     var body: some View {
         let layout = controller.layout
-        let shape = RoundedRectangle(cornerRadius: cornerRadius(for: layout), style: .continuous)
+        let isShown = controller.isShown
+        let barLength = layout.isVertical ? layout.size.height : layout.size.width
 
         ZStack(alignment: .topLeading) {
+            // Only the glass goes in the container. Anything else inside a GlassEffectContainer
+            // is composited beneath the glass and comes out blurred, so the tiles sit above it.
+            OrbGlassGroup {
+                glass(layout: layout, isShown: isShown)
+            }
+            .frame(width: layout.size.width, height: layout.size.height, alignment: .topLeading)
+
             ForEach(Array(layout.dividerOffsets.enumerated()), id: \.offset) { _, offset in
                 DockDivider(vertical: layout.isVertical, length: layout.iconSize * 0.62)
+                    .dockEmerge(
+                        isShown: isShown,
+                        order: DockEmergeGeometry.spreadOrder(mainCenter: offset, barLength: barLength),
+                        edge: layout.edge
+                    )
                     .position(dividerCenter(offset: offset, layout: layout))
             }
 
             ForEach(layout.slots, id: \.kind) { slot in
                 tile(for: slot, layout: layout)
                     .frame(width: slot.iconSize, height: slot.iconSize)
+                    .dockEmerge(
+                        isShown: isShown,
+                        order: DockEmergeGeometry.spreadOrder(
+                            mainCenter: slot.mainCenter(vertical: layout.isVertical),
+                            barLength: barLength
+                        ),
+                        edge: layout.edge
+                    )
                     .position(slot.iconCenter)
             }
         }
         .frame(width: layout.size.width, height: layout.size.height, alignment: .topLeading)
-        .orbGlass(theme: settings.appearanceTheme, in: shape, fallbackCornerRadius: cornerRadius(for: layout))
         .overlay(DockInteractionOverlay(controller: controller).padding(liftInsets(for: layout)))
+    }
+
+    /// The bar's glass. Hidden, it is a drop at the edge strip; revealing swells it into the bar
+    /// (overshooting a little, like liquid), and hiding draws it back into the strip.
+    private func glass(layout: DockLayout, isShown: Bool) -> some View {
+        let open = CGRect(origin: .zero, size: layout.size)
+        let still = DockEmergeMotion.reduceMotion
+        let rect = isShown || still
+            ? open
+            : DockEmergeGeometry.collapsedRect(bar: controller.barFrame, panel: controller.panelSize, edge: layout.edge)
+        return Color.clear
+            .frame(width: rect.width, height: rect.height)
+            .orbGlass(theme: settings.appearanceTheme, in: DockBarShape(), fallbackCornerRadius: cornerRadius(for: layout))
+            .position(x: rect.midX, y: rect.midY)
+            .animation(isShown ? DockEmergeMotion.grow : DockEmergeMotion.shrink, value: isShown)
+            // Visible at once when revealing; on hiding it fades only once it is nearly back
+            // in the strip, where the edge hint takes over.
+            .animation(isShown ? .easeOut(duration: 0.08) : .easeIn(duration: 0.08).delay(still ? 0 : 0.13)) {
+                $0.opacity(isShown ? 1 : 0)
+            }
+            .allowsHitTesting(false)
     }
 
     /// The interaction layer reaches over the space magnified icons grow into.
@@ -329,6 +352,7 @@ struct DockBarView: View {
                     iconSize: slot.iconSize,
                     isOpen: controller.openStack == slot.kind,
                     isPressed: isPressed,
+                    displayMode: settings.displayMode(forFolder: path),
                     reflection: reflection
                 )
                 .scaleEffect(scale, anchor: anchor)
@@ -686,39 +710,141 @@ private extension Array {
     }
 }
 
-/// A folder stack: its newest items fanned like the native Dock's stacks, or the folder's own
-/// icon while it is empty.
+/// A folder stack: its newest items fanned like the native Dock's stacks (with the folder's own
+/// icon as a corner badge, so Downloads and Documents stay tellable apart), or just the folder
+/// icon. A file landing in the folder drops onto the tile, which bounces and ripples the lake.
 private struct FolderStackTileView: View {
     let path: String
     @ObservedObject var files: FileStackManager
     let iconSize: CGFloat
     let isOpen: Bool
     let isPressed: Bool
+    let displayMode: FolderDisplayMode
     let reflection: DockReflectionConfig
+
+    /// The arrival whose drop has started. While a newer one is pending, the newest file is
+    /// held above the stack, so it never flashes in place before falling.
+    @State private var droppedSerial = 0
+    /// 0 while the newest file hangs above the stack, 1 once it has landed.
+    @State private var dropProgress: CGFloat = 1
 
     var body: some View {
         let recent = Array(files.entries(for: path).prefix(3))
+        let arrival = files.arrival(for: path)
+        let arrivalSerial = arrival?.serial ?? 0
+        let progress = arrivalSerial != droppedSerial ? 0 : dropProgress
+        let anchor = edgeAnchor
         ZStack {
-            if recent.isEmpty {
+            if displayMode == .folder || recent.isEmpty {
                 IconImage(image: files.folderIcon(for: path), size: iconSize)
             } else {
-                // Newest file on top, older ones fanned behind it.
-                ForEach(Array(recent.enumerated().reversed()), id: \.element.id) { index, entry in
-                    IconImage(image: files.preview(for: entry, pointSize: iconSize), size: iconSize * 0.82)
-                        .shadow(color: .black.opacity(0.18), radius: 2, y: 1)
+                // Older files fanned behind the newest one.
+                ForEach(Array(recent.enumerated().dropFirst().reversed()), id: \.element.id) { index, entry in
+                    preview(of: entry)
                         .rotationEffect(.degrees(isOpen ? 0 : fanAngle(index)))
                         .offset(x: isOpen ? 0 : CGFloat(index) * 2.5, y: CGFloat(index) * -2)
                 }
+                // The newest file is its own layer rather than part of the ForEach: animations
+                // driven from here don't reach views inside it, and this one has to fall.
+                if let newest = recent.first {
+                    let isLanding = arrival?.isLanding(newest.url) == true
+                    let remaining = isLanding ? 1 - progress : 0
+                    preview(of: newest)
+                        .offset(x: dropDistance.width * remaining, y: dropDistance.height * remaining)
+                        .opacity(isLanding ? Double(min(1, max(0, progress * 2.5))) : 1)
+                }
+                IconImage(image: files.folderIcon(for: path), size: iconSize * 0.4)
+                    .shadow(color: .black.opacity(0.22), radius: 1.5, y: 1)
+                    .offset(x: iconSize * 0.31, y: iconSize * 0.31)
             }
         }
         .frame(width: iconSize, height: iconSize)
         .brightness(isPressed ? -0.2 : 0)
         .animation(.spring(response: 0.3, dampingFraction: 0.78), value: isOpen)
-        .dockReflection(reflection, tileSize: iconSize, pulse: isPressed)
+        .keyframeAnimator(initialValue: CGFloat(1), trigger: arrivalSerial) { content, scale in
+            content.scaleEffect(scale, anchor: anchor)
+        } keyframes: { _ in
+            // Wait for the file to fall, give a little on impact, then settle.
+            KeyframeTrack {
+                CubicKeyframe(1, duration: 0.2)
+                SpringKeyframe(1.1, duration: 0.12, spring: .snappy)
+                SpringKeyframe(1, duration: 0.5, spring: .bouncy)
+            }
+        }
+        .dockReflection(reflection, tileSize: iconSize, pulse: isPressed, wave: arrivalSerial)
+        .onChange(of: arrivalSerial) { _, serial in
+            startDrop(serial)
+        }
+    }
+
+    private func startDrop(_ serial: Int) {
+        var still = Transaction()
+        still.disablesAnimations = true
+        withTransaction(still) {
+            droppedSerial = serial
+            dropProgress = DockEmergeMotion.reduceMotion ? 1 : 0
+        }
+        guard !DockEmergeMotion.reduceMotion else { return }
+        // Next turn of the run loop, so the raised position is drawn before the fall begins.
+        DispatchQueue.main.async {
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.62)) {
+                dropProgress = 1
+            }
+        }
+    }
+
+    private func preview(of entry: FileEntry) -> some View {
+        FilePreviewImage(
+            image: files.preview(for: entry, pointSize: iconSize),
+            size: iconSize * 0.82,
+            isThumbnail: files.hasThumbnail(for: entry)
+        )
+        .shadow(color: .black.opacity(0.18), radius: 2, y: 1)
     }
 
     private func fanAngle(_ index: Int) -> Double {
         [0, -9, 8][min(index, 2)]
+    }
+
+    /// A new file falls in from the screen's interior side.
+    private var dropDistance: CGSize {
+        let distance = iconSize * 0.8
+        switch reflection.edge {
+        case .bottom: return CGSize(width: 0, height: -distance)
+        case .left: return CGSize(width: distance, height: 0)
+        case .right: return CGSize(width: -distance, height: 0)
+        }
+    }
+
+    private var edgeAnchor: UnitPoint {
+        switch reflection.edge {
+        case .bottom: return .bottom
+        case .left: return .leading
+        case .right: return .trailing
+        }
+    }
+}
+
+/// A file's preview. Quick Look thumbnails get rounded corners and a hairline so photos and white
+/// documents keep an edge on glass; file icons already carry their own shape.
+///
+/// One view for both, with only its image and styling changing: swapping in a different view
+/// when the thumbnail arrives would escape any animation in flight (a file dropping onto its
+/// stack lands in place instead of falling).
+struct FilePreviewImage: View {
+    let image: NSImage
+    let size: CGFloat
+    let isThumbnail: Bool
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: isThumbnail ? max(2, size * 0.06) : 0, style: .continuous)
+        Image(nsImage: image)
+            .resizable()
+            .interpolation(.high)
+            .aspectRatio(contentMode: .fit)
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(Color.primary.opacity(isThumbnail ? 0.16 : 0), lineWidth: 0.5))
+            .frame(width: size, height: size)
     }
 }
 
@@ -782,7 +908,10 @@ private struct EdgeHintView: View {
     var body: some View {
         Capsule(style: .continuous)
             .fill(Color.primary.opacity(0.22))
-            .frame(width: edge.isVertical ? 4 : 46, height: edge.isVertical ? 46 : 4)
+            .frame(
+                width: edge.isVertical ? EdgeHintGeometry.thickness : EdgeHintGeometry.length,
+                height: edge.isVertical ? EdgeHintGeometry.length : EdgeHintGeometry.thickness
+            )
             .overlay(
                 Capsule(style: .continuous)
                     .strokeBorder(Color.white.opacity(0.35), lineWidth: 0.5)

@@ -324,6 +324,17 @@ struct PreferencesView: View {
                             }
                             Spacer()
                             Picker("", selection: Binding(
+                                get: { settings.displayMode(forFolder: path) },
+                                set: { settings.folderDisplayModes[path] = $0.rawValue }
+                            )) {
+                                ForEach(FolderDisplayMode.allCases) { mode in
+                                    Text(mode.displayName).tag(mode)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 78)
+                            .help("Dock 中显示为最新文件的堆叠，或文件夹图标")
+                            Picker("", selection: Binding(
                                 get: { settings.sortMode(forFolder: path) },
                                 set: { settings.folderSortModes[path] = $0.rawValue }
                             )) {
@@ -334,8 +345,7 @@ struct PreferencesView: View {
                             .labelsHidden()
                             .frame(width: 104)
                             Button(role: .destructive) {
-                                settings.folderStacks.removeAll { $0 == path }
-                                settings.folderSortModes[path] = nil
+                                settings.removeFolderStack(path)
                             } label: {
                                 Image(systemName: "minus.circle")
                             }

@@ -63,9 +63,12 @@ extension View {
         _ config: DockReflectionConfig,
         tileSize: CGFloat,
         contentInset: CGFloat = ReflectionGeometry.iconInset,
-        pulse: Bool = false
+        pulse: Bool = false,
+        wave: Int = 0
     ) -> some View {
-        modifier(DockReflectionModifier(config: config, tileSize: tileSize, contentInset: contentInset, pulse: pulse))
+        modifier(DockReflectionModifier(
+            config: config, tileSize: tileSize, contentInset: contentInset, pulse: pulse, wave: wave
+        ))
     }
 }
 
@@ -77,6 +80,8 @@ private struct DockReflectionModifier: ViewModifier {
     let contentInset: CGFloat
     /// The tile is being pressed: a lake answers with a ripple.
     let pulse: Bool
+    /// Any change sends a ripple out too (a file landing on a stack).
+    let wave: Int
 
     func body(content: Content) -> some View {
         let style = config.resolvedStyle(rippleAvailable: DockShaders.library != nil)
@@ -104,7 +109,7 @@ private struct DockReflectionModifier: ViewModifier {
         return content
             .scaleEffect(x: vertical ? -1 : 1, y: vertical ? 1 : -1)
             .scaleEffect(x: vertical ? squash : 1, y: vertical ? 1 : squash, anchor: frameAlignment.unitPoint)
-            .modifier(RippleIfLake(isLake: style == .lake, depth: geometry.length, pulse: pulse))
+            .modifier(RippleIfLake(isLake: style == .lake, depth: geometry.length, pulse: pulse, wave: wave))
             .frame(
                 width: vertical ? geometry.length : tileSize,
                 height: vertical ? tileSize : geometry.length,
@@ -177,23 +182,26 @@ private struct RippleIfLake: ViewModifier {
     let isLake: Bool
     let depth: CGFloat
     let pulse: Bool
+    let wave: Int
 
     func body(content: Content) -> some View {
         if isLake, let library = DockShaders.library {
-            content.modifier(LakeRipple(library: library, depth: depth, pulse: pulse))
+            content.modifier(LakeRipple(library: library, depth: depth, pulse: pulse, wave: wave))
         } else {
             content
         }
     }
 }
 
-/// A still lake with a fixed ripple; pressing the tile sends a wave out across it.
+/// A still lake with a fixed ripple; pressing the tile (or a file landing on it) sends a wave
+/// out across it.
 ///
 /// The timeline only runs during that wave, so a resting Dock costs nothing to keep on screen.
 private struct LakeRipple: ViewModifier {
     let library: ShaderLibrary
     let depth: CGFloat
     let pulse: Bool
+    let wave: Int
 
     @State private var pulseStart: Date?
 
@@ -216,13 +224,20 @@ private struct LakeRipple: ViewModifier {
             )
         }
         .onChange(of: pulse) { _, isPressed in
-            guard isPressed, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-            let start = Date()
-            pulseStart = start
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.pulseDuration) {
-                if pulseStart == start {
-                    pulseStart = nil
-                }
+            if isPressed { startPulse() }
+        }
+        .onChange(of: wave) { _, _ in
+            startPulse()
+        }
+    }
+
+    private func startPulse() {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let start = Date()
+        pulseStart = start
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.pulseDuration) {
+            if pulseStart == start {
+                pulseStart = nil
             }
         }
     }
