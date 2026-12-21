@@ -49,6 +49,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// Opening OrbDock again (from Finder, Launchpad or Spotlight) while it runs shows its
+    /// settings, as with any app that has no window of its own.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openPreferencesWindow()
+        return true
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         guard !UpdateManager.shared.isTerminatingForUpdate, !AppRelauncher.isRelaunching else { return }
         if settings.restoreSystemDockOnQuit {

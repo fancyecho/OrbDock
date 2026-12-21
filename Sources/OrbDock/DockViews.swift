@@ -9,6 +9,7 @@ struct DockRootView: View {
     @ObservedObject var appManager: AppManager
     @ObservedObject var files: FileStackManager
     @ObservedObject var badges: DockBadgeService
+    @ObservedObject var attention: DockAttentionService
     @Namespace private var glassNamespace
 
     init(controller: DockController) {
@@ -17,6 +18,7 @@ struct DockRootView: View {
         self.appManager = controller.appManager
         self.files = controller.files
         self.badges = controller.badges
+        self.attention = controller.attention
     }
 
     var body: some View {
@@ -35,12 +37,28 @@ struct DockRootView: View {
                 .animation(showsEdgeHint ? .easeOut(duration: 0.16).delay(0.14) : .easeOut(duration: 0.08), value: showsEdgeHint)
                 .allowsHitTesting(false)
 
+            // While hidden, an app asking for attention hops out of the screen edge where its
+            // tile would be — the native Dock's peek. At rest it sits just past the edge.
+            let peeks = attentionPeeks(layout: layout, bar: bar, panel: panel)
+            ZStack(alignment: .topLeading) {
+                ForEach(peeks) { peek in
+                    IconImage(image: peek.icon, size: layout.iconSize)
+                        .iconMotion(.attention, isActive: true, size: layout.iconSize * 2, edge: layout.edge)
+                        .position(peek.center)
+                        .transition(.opacity)
+                }
+            }
+            .frame(width: panel.width, height: panel.height, alignment: .topLeading)
+            .animation(.easeOut(duration: 0.25), value: peeks.map(\.id))
+            .allowsHitTesting(false)
+
             ZStack(alignment: .topLeading) {
                 // The bar keeps its glass in a container of its own (see DockBarView): transient
                 // glass (labels, window strips) must never merge with it, or the bar's whole shape
                 // re-renders and flashes. It animates its own reveal (DockEmerge), so it is never
                 // moved or faded here.
-                DockBarView(controller: controller, settings: settings, appManager: appManager, files: files, badges: badges)
+                DockBarView(controller: controller, settings: settings, appManager: appManager, files: files,
+                            badges: badges, attention: attention)
                     .frame(width: bar.width, height: bar.height)
                     .position(x: bar.midX, y: bar.midY)
                     .frame(width: panel.width, height: panel.height, alignment: .topLeading)
@@ -125,6 +143,31 @@ struct DockRootView: View {
         return .scale(scale: 0.8, anchor: anchor).combined(with: .opacity)
     }
 
+    // MARK: Attention Peek
+
+    private struct AttentionPeek: Identifiable {
+        let id: String
+        let icon: NSImage
+        let center: CGPoint
+    }
+
+    private func attentionPeeks(layout: DockLayout, bar: CGRect, panel: CGSize) -> [AttentionPeek] {
+        guard !controller.isShown, settings.showAttention else { return [] }
+        let hidden = layout.iconSize / 2 + 2
+        return layout.slots.compactMap { slot in
+            guard let id = slot.kind.appID,
+                  let item = appManager.item(withID: id),
+                  attention.isRequesting(item) else { return nil }
+            let center: CGPoint
+            switch layout.edge {
+            case .bottom: center = CGPoint(x: bar.minX + slot.iconCenter.x, y: panel.height + hidden)
+            case .left: center = CGPoint(x: -hidden, y: bar.minY + slot.iconCenter.y)
+            case .right: center = CGPoint(x: panel.width + hidden, y: bar.minY + slot.iconCenter.y)
+            }
+            return AttentionPeek(id: id, icon: item.icon, center: center)
+        }
+    }
+
     // MARK: Edge Hint
 
     private var showsEdgeHint: Bool {
@@ -151,14 +194,14 @@ struct DockRootView: View {
 
         let bar = controller.barFrame
         let layout = controller.layout
-        let lift = settings.magnifyOnHover ? layout.iconSize * 0.24 : 0
-        let gap: CGFloat = 10 + lift
+        let gap: CGFloat = 10 + controller.interiorLift
+        let center = controller.displayedCenter(of: slot)
         let height: CGFloat = 28
         let sideWidth: CGFloat = 220
 
         switch layout.edge {
         case .bottom:
-            let x = bar.minX + slot.iconCenter.x
+            let x = bar.minX + center.x
             let clampedX = min(max(x, 90), controller.panelSize.width - 90)
             return TooltipPlacement(
                 text: text,
@@ -170,7 +213,7 @@ struct DockRootView: View {
         case .left:
             return TooltipPlacement(
                 text: text,
-                center: CGPoint(x: bar.maxX + gap + sideWidth / 2, y: bar.minY + slot.iconCenter.y),
+                center: CGPoint(x: bar.maxX + gap + sideWidth / 2, y: bar.minY + center.y),
                 frameSize: CGSize(width: sideWidth, height: height),
                 alignment: .leading,
                 growAnchor: .leading
@@ -178,7 +221,7 @@ struct DockRootView: View {
         case .right:
             return TooltipPlacement(
                 text: text,
-                center: CGPoint(x: bar.minX - gap - sideWidth / 2, y: bar.minY + slot.iconCenter.y),
+                center: CGPoint(x: bar.minX - gap - sideWidth / 2, y: bar.minY + center.y),
                 frameSize: CGSize(width: sideWidth, height: height),
                 alignment: .trailing,
                 growAnchor: .trailing
@@ -218,17 +261,19 @@ struct DockBarView: View {
     @ObservedObject var appManager: AppManager
     @ObservedObject var files: FileStackManager
     @ObservedObject var badges: DockBadgeService
+    @ObservedObject var attention: DockAttentionService
 
     var body: some View {
         let layout = controller.layout
         let isShown = controller.isShown
         let barLength = layout.isVertical ? layout.size.height : layout.size.width
+        let magnifier = controller.magnifier
 
         ZStack(alignment: .topLeading) {
             // Only the glass goes in the container. Anything else inside a GlassEffectContainer
             // is composited beneath the glass and comes out blurred, so the tiles sit above it.
             OrbGlassGroup {
-                glass(layout: layout, isShown: isShown)
+                glass(layout: layout, isShown: isShown, magnifier: magnifier)
             }
             .frame(width: layout.size.width, height: layout.size.height, alignment: .topLeading)
 
@@ -239,7 +284,8 @@ struct DockBarView: View {
                         order: DockEmergeGeometry.spreadOrder(mainCenter: offset, barLength: barLength),
                         edge: layout.edge
                     )
-                    .position(dividerCenter(offset: offset, layout: layout))
+                    .position(dividerCenter(offset: offset + magnifier.displacement(at: offset), layout: layout))
+                    .animation(Self.magnifySpring, value: magnifier.displacement(at: offset))
             }
 
             ForEach(layout.slots, id: \.kind) { slot in
@@ -253,7 +299,8 @@ struct DockBarView: View {
                         ),
                         edge: layout.edge
                     )
-                    .position(slot.iconCenter)
+                    .position(controller.displayedCenter(of: slot))
+                    .animation(Self.magnifySpring, value: magnifier.displacement(at: slot.mainCenter(vertical: layout.isVertical)))
             }
         }
         .frame(width: layout.size.width, height: layout.size.height, alignment: .topLeading)
@@ -262,16 +309,25 @@ struct DockBarView: View {
 
     /// The bar's glass. Hidden, it is a drop at the edge strip; revealing swells it into the bar
     /// (overshooting a little, like liquid), and hiding draws it back into the strip.
-    private func glass(layout: DockLayout, isShown: Bool) -> some View {
-        let open = CGRect(origin: .zero, size: layout.size)
+    /// How tiles follow the pointer: quick enough to track it, soft enough not to jitter.
+    static let magnifySpring = Animation.spring(response: 0.2, dampingFraction: 0.82)
+
+    private func glass(layout: DockLayout, isShown: Bool, magnifier: DockMagnifier) -> some View {
+        // Magnified icons push the bar's ends outward; the glass stretches with them.
+        let reach = magnifier.endExtension(length: layout.isVertical ? layout.size.height : layout.size.width)
+        let open = layout.isVertical
+            ? CGRect(x: 0, y: reach.start, width: layout.size.width, height: layout.size.height - reach.start + reach.end)
+            : CGRect(x: reach.start, y: 0, width: layout.size.width - reach.start + reach.end, height: layout.size.height)
         let still = DockEmergeMotion.reduceMotion
         let rect = isShown || still
             ? open
             : DockEmergeGeometry.collapsedRect(bar: controller.barFrame, panel: controller.panelSize, edge: layout.edge)
         return Color.clear
             .frame(width: rect.width, height: rect.height)
-            .orbGlass(theme: settings.appearanceTheme, in: DockBarShape(), fallbackCornerRadius: cornerRadius(for: layout))
+            .orbGlass(theme: settings.appearanceTheme, in: DockBarShape(), fallbackCornerRadius: cornerRadius(for: layout),
+                      crystalWhenClear: true)
             .position(x: rect.midX, y: rect.midY)
+            .animation(Self.magnifySpring, value: CGSize(width: reach.start, height: reach.end))
             .animation(isShown ? DockEmergeMotion.grow : DockEmergeMotion.shrink, value: isShown)
             // Visible at once when revealing; on hiding it fades only once it is nearly back
             // in the strip, where the edge hint takes over.
@@ -328,6 +384,7 @@ struct DockBarView: View {
                     isPressed: isPressed,
                     isDropTarget: isDropTarget,
                     isLaunching: appManager.launchingIDs.contains(id),
+                    isRequestingAttention: settings.showAttention && attention.isRequesting(item),
                     badge: settings.showBadges ? badges.badge(for: item) : nil,
                     reflection: reflection
                 )
@@ -381,16 +438,9 @@ struct DockBarView: View {
         }
     }
 
-    /// Smooth cosine wave around the pointer, like the native Dock's magnification.
+    /// Scale of a tile under the hover magnification (see DockMagnifier).
     private func magnification(for slot: DockSlot, layout: DockLayout) -> CGFloat {
-        guard settings.magnifyOnHover,
-              controller.dragState == nil,
-              let pointer = controller.pointerMainOffset else { return 1 }
-        let distance = abs(slot.mainCenter(vertical: layout.isVertical) - pointer)
-        let reach = layout.tileExtent * 2
-        guard distance < reach else { return 1 }
-        let eased = (1 + cos(Double(distance / reach) * .pi)) / 2
-        return 1 + 0.22 * CGFloat(eased)
+        controller.magnifier.scale(at: slot.mainCenter(vertical: layout.isVertical))
     }
 
     private func edgeAnchor(_ edge: DockEdge) -> UnitPoint {
@@ -428,7 +478,7 @@ struct IconImage: View {
     }
 }
 
-private struct AppTileView: View {
+struct AppTileView: View {
     let item: DockItem
     let iconSize: CGFloat
     let edge: DockEdge
@@ -437,15 +487,23 @@ private struct AppTileView: View {
     let isPressed: Bool
     let isDropTarget: Bool
     let isLaunching: Bool
+    let isRequestingAttention: Bool
     let badge: String?
     let reflection: DockReflectionConfig
 
+    /// Ripples sent across the lake: one when a launch finishes, one on every attention hop.
+    @State private var ripples = 0
+
     var body: some View {
+        let isLake = reflection.resolvedStyle(rippleAvailable: DockShaders.library != nil) == .lake
         ZStack {
             IconImage(image: item.icon, size: iconSize)
                 .opacity(item.isHidden ? 0.5 : 1)
                 .brightness(isPressed ? -0.22 : 0)
-                .dockReflection(reflection, tileSize: iconSize, pulse: isPressed)
+                // Before the reflection, so the reflection moves with the icon (mirrored).
+                .iconMotion(.attention, isActive: isRequestingAttention, size: iconSize, edge: edge)
+                .iconMotion(.float, isActive: isLaunching && isLake, size: iconSize, edge: edge)
+                .dockReflection(reflection, tileSize: iconSize, pulse: isPressed, wave: ripples)
                 .overlay {
                     if isDropTarget {
                         RoundedRectangle(cornerRadius: iconSize * 0.26, style: .continuous)
@@ -470,11 +528,25 @@ private struct AppTileView: View {
                 .offset(lightOffset)
         }
         .frame(width: iconSize, height: iconSize)
+        .onChange(of: isLaunching) { wasLaunching, launching in
+            // The app is up: it settles onto the water with a ripple.
+            if wasLaunching, !launching, item.isRunning { ripples += 1 }
+        }
+        .task(id: isRequestingAttention) {
+            guard isRequestingAttention else { return }
+            // A ripple as each big hop lands (see IconMotion.attention).
+            try? await Task.sleep(nanoseconds: 550_000_000)
+            while !Task.isCancelled {
+                ripples += 1
+                try? await Task.sleep(nanoseconds: UInt64(IconMotion.attention.period * 1_000_000_000))
+            }
+        }
     }
 
     private var lightState: RunningLight.State {
         if isLaunching { return .launching }
         guard item.isRunning else { return .off }
+        if isRequestingAttention { return .attention }
         if item.isActive { return .active }
         if item.isHidden { return .hidden }
         return .running
@@ -500,6 +572,8 @@ struct RunningLight: View {
         case active
         case hidden
         case launching
+        /// Asking for attention: a warm amber, distinct from the blue of the frontmost app.
+        case attention
     }
 
     let state: State
@@ -513,8 +587,9 @@ struct RunningLight: View {
 
     var body: some View {
         let vertical = edge.isVertical
-        let coreLength: CGFloat = state == .active ? 12 : 4
-        let poolLength = iconSize * (state == .active ? 0.8 : 0.55)
+        let isStrong = state == .active || state == .attention
+        let coreLength: CGFloat = isStrong ? 12 : 4
+        let poolLength = iconSize * (isStrong ? 0.8 : 0.55)
 
         ZStack {
             Ellipse()
@@ -536,7 +611,7 @@ struct RunningLight: View {
                         Capsule().strokeBorder(neutral.opacity(isDark ? 0.55 : 0.32), lineWidth: 1)
                     }
                 }
-                .shadow(color: glowColor.opacity(haloOpacity), radius: state == .active ? 4 : 2)
+                .shadow(color: glowColor.opacity(haloOpacity), radius: isStrong ? 4 : 2)
         }
         .opacity(state == .off ? 0 : (breathe ? 0.45 : 1))
         .scaleEffect(breathe ? 1.25 : 1)
@@ -551,13 +626,18 @@ struct RunningLight: View {
     }
 
     private var glowColor: Color {
-        state == .active || state == .launching ? .accentColor : neutral
+        switch state {
+        case .active, .launching: return .accentColor
+        case .attention: return OrbAccents.transientAmber
+        case .off, .running, .hidden: return neutral
+        }
     }
 
     private var coreColor: Color {
         switch state {
         case .off, .hidden: return .clear
         case .active, .launching: return .accentColor
+        case .attention: return OrbAccents.transientAmber
         case .running: return neutral.opacity(isDark ? 0.78 : 0.42)
         }
     }
@@ -565,7 +645,7 @@ struct RunningLight: View {
     private var poolOpacity: Double {
         switch state {
         case .off: return 0
-        case .active: return isDark ? 0.42 : 0.30
+        case .active, .attention: return isDark ? 0.42 : 0.30
         case .launching: return isDark ? 0.36 : 0.26
         case .running: return isDark ? 0.16 : 0.05
         case .hidden: return isDark ? 0.08 : 0.03
@@ -575,7 +655,7 @@ struct RunningLight: View {
     /// A glow reads as light in the dark; in the light it reads as a smudge, so only colour glows.
     private var haloOpacity: Double {
         switch state {
-        case .active: return 0.7
+        case .active, .attention: return 0.7
         case .launching: return 0.45
         case .running, .hidden: return isDark ? 0.35 : 0
         case .off: return 0

@@ -267,6 +267,7 @@ final class OrbDockSettings: ObservableObject {
         static let showEdgeHint = "orbdock.dock.showEdgeHint"
         static let iconSize = "orbdock.dock.iconSize"
         static let magnifyOnHover = "orbdock.dock.magnifyOnHover"
+        static let magnification = "orbdock.dock.magnification"
         static let appearanceTheme = "orbdock.appearanceTheme.v2"
         static let hapticIntensity = "orbdock.hapticIntensity"
         static let hotkeyOption = "orbdock.hotkeyOption"
@@ -281,6 +282,7 @@ final class OrbDockSettings: ObservableObject {
         static let hideOnTyping = "orbdock.dock.hideOnTyping"
         static let showWindowPreviews = "orbdock.dock.showWindowPreviews"
         static let showBadges = "orbdock.dock.showBadges"
+        static let showAttention = "orbdock.dock.showAttention"
         static let softenGlassRim = "orbdock.appearance.softenGlassRim"
         static let reflectionStyle = "orbdock.appearance.reflectionStyle"
         static let hiddenTrayIDs = "orbdock.dock.hiddenTrayIDs"
@@ -289,6 +291,7 @@ final class OrbDockSettings: ObservableObject {
     }
 
     static let iconSizeRange: ClosedRange<Double> = 36...72
+    static let magnificationRange: ClosedRange<Double> = 0.1...1.0
 
     private let defaults: UserDefaults
 
@@ -318,6 +321,16 @@ final class OrbDockSettings: ObservableObject {
 
     @Published var magnifyOnHover: Bool {
         didSet { defaults.set(magnifyOnHover, forKey: Key.magnifyOnHover) }
+    }
+
+    /// Extra scale of the icon under the pointer: 0.22 → 1.22×, up to 2× like the native Dock.
+    @Published var magnification: Double {
+        didSet { defaults.set(magnification, forKey: Key.magnification) }
+    }
+
+    /// The magnification actually applied (none when hover magnification is off).
+    var effectiveMagnification: CGFloat {
+        magnifyOnHover ? CGFloat(magnification) : 0
     }
 
     /// Tones down the bright specular rim Liquid Glass draws around large shapes.
@@ -403,6 +416,11 @@ final class OrbDockSettings: ObservableObject {
         didSet { defaults.set(showBadges, forKey: Key.showBadges) }
     }
 
+    /// Bounce apps that ask for attention (a dialog waiting, a call coming in).
+    @Published var showAttention: Bool {
+        didSet { defaults.set(showAttention, forKey: Key.showAttention) }
+    }
+
     @Published var hiddenTrayIDs: [String] {
         didSet { defaults.set(hiddenTrayIDs, forKey: Key.hiddenTrayIDs) }
     }
@@ -439,6 +457,8 @@ final class OrbDockSettings: ObservableObject {
         let storedIcon = defaults.object(forKey: Key.iconSize) as? Double ?? 50
         self.iconSize = min(max(storedIcon, Self.iconSizeRange.lowerBound), Self.iconSizeRange.upperBound)
         self.magnifyOnHover = storedBool(Key.magnifyOnHover, default: true)
+        let storedMagnification = defaults.object(forKey: Key.magnification) as? Double ?? 0.22
+        self.magnification = min(max(storedMagnification, Self.magnificationRange.lowerBound), Self.magnificationRange.upperBound)
         self.appearanceTheme = stored(Key.appearanceTheme, default: AppearanceTheme.systemGlass)
         self.softenGlassRim = storedBool(Key.softenGlassRim, default: true)
         self.reflectionStyle = stored(Key.reflectionStyle, default: ReflectionStyle.lake)
@@ -459,6 +479,7 @@ final class OrbDockSettings: ObservableObject {
         self.hideOnTyping = storedBool(Key.hideOnTyping, default: true)
         self.showWindowPreviews = storedBool(Key.showWindowPreviews, default: true)
         self.showBadges = storedBool(Key.showBadges, default: true)
+        self.showAttention = storedBool(Key.showAttention, default: true)
         self.hiddenTrayIDs = defaults.stringArray(forKey: Key.hiddenTrayIDs) ?? []
         self.restoreSystemDockOnQuit = storedBool(Key.restoreSystemDockOnQuit, default: true)
     }

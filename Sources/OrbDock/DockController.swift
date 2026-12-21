@@ -89,6 +89,7 @@ final class DockController: ObservableObject {
     let systemDock: SystemDockManager
     let previews: WindowPreviewService
     let badges: DockBadgeService
+    let attention: DockAttentionService
     var onOpenPreferences: ((PreferencesTab?) -> Void)?
     var onClosePreferences: (() -> Void)?
 
@@ -128,7 +129,8 @@ final class DockController: ObservableObject {
         accessibility: AccessibilityService = .shared,
         systemDock: SystemDockManager = .shared,
         previews: WindowPreviewService = .shared,
-        badges: DockBadgeService = .shared
+        badges: DockBadgeService = .shared,
+        attention: DockAttentionService = .shared
     ) {
         self.settings = settings
         self.appManager = appManager
@@ -137,6 +139,7 @@ final class DockController: ObservableObject {
         self.systemDock = systemDock
         self.previews = previews
         self.badges = badges
+        self.attention = attention
         self.engine = DockVisibilityEngine(config: .init(
             policy: settings.visibilityPolicy,
             linger: settings.lingerDuration.seconds
@@ -365,11 +368,13 @@ final class DockController: ObservableObject {
     /// Slot frame converted to screen coordinates (for anchoring popovers).
     private func screenRect(of slot: DockSlot) -> CGRect {
         let glass = glassRectOnScreen()
+        let shift = magnifier.displacement(at: slot.mainCenter(vertical: layout.isVertical))
+        let frame = layout.isVertical ? slot.frame.offsetBy(dx: 0, dy: shift) : slot.frame.offsetBy(dx: shift, dy: 0)
         return CGRect(
-            x: glass.minX + slot.frame.minX,
-            y: glass.maxY - slot.frame.maxY,
-            width: slot.frame.width,
-            height: slot.frame.height
+            x: glass.minX + frame.minX,
+            y: glass.maxY - frame.maxY,
+            width: frame.width,
+            height: frame.height
         )
     }
 
@@ -406,7 +411,26 @@ final class DockController: ObservableObject {
 
     /// Extra reach toward the screen interior covered by magnified icons.
     var interiorLift: CGFloat {
-        settings.magnifyOnHover ? (layout.iconSize * 0.24).rounded() : 0
+        let amount = settings.effectiveMagnification
+        return amount > 0 ? (layout.iconSize * (amount + 0.02)).rounded() : 0
+    }
+
+    /// The hover magnification right now: every tile's scale and how far it is pushed aside.
+    var magnifier: DockMagnifier {
+        guard dragState == nil, let pointer = pointerMainOffset else { return .none }
+        return DockMagnifier(
+            amount: settings.effectiveMagnification,
+            reach: layout.tileExtent * DockMagnifier.reachInTiles,
+            pointer: pointer
+        )
+    }
+
+    /// A slot's centre as drawn, pushed aside by the magnification (bar coordinates).
+    func displayedCenter(of slot: DockSlot) -> CGPoint {
+        let shift = magnifier.displacement(at: slot.mainCenter(vertical: layout.isVertical))
+        return layout.isVertical
+            ? CGPoint(x: slot.iconCenter.x, y: slot.iconCenter.y + shift)
+            : CGPoint(x: slot.iconCenter.x + shift, y: slot.iconCenter.y)
     }
 
     /// Area that receives clicks: the glass bar plus the space magnified icons grow into.
@@ -497,6 +521,14 @@ final class DockController: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] enabled in
                 if !enabled { self?.closeStrip(animated: true) }
+            }
+            .store(in: &cancellables)
+
+        // Attention is watched even while the Dock is hidden: that is when it matters most.
+        settings.$showAttention
+            .receive(on: RunLoop.main)
+            .sink { [weak self] enabled in
+                if enabled { self?.attention.start() } else { self?.attention.stop() }
             }
             .store(in: &cancellables)
 
@@ -1097,19 +1129,20 @@ final class DockController: ObservableObject {
         let inset = DockPanelMetrics.stripEdgeInset
         // The droplet floats where the name label sits, never touching the bar.
         let budGap: CGFloat = 10 + interiorLift
+        let center = displayedCenter(of: slot)
         switch layout.edge {
         case .bottom:
-            let centerX = bar.minX + slot.iconCenter.x
+            let centerX = bar.minX + center.x
             let x = min(max(centerX - size.width / 2, inset), panelSize.width - size.width - inset)
             let frame = CGRect(x: x, y: bar.minY - gap - size.height, width: size.width, height: size.height)
             return (frame, CGRect(x: centerX - 18, y: bar.minY - budGap - 14, width: 36, height: 14))
         case .left:
-            let centerY = bar.minY + slot.iconCenter.y
+            let centerY = bar.minY + center.y
             let y = min(max(centerY - size.height / 2, inset), panelSize.height - size.height - inset)
             let frame = CGRect(x: bar.maxX + gap, y: y, width: size.width, height: size.height)
             return (frame, CGRect(x: bar.maxX + budGap, y: centerY - 18, width: 14, height: 36))
         case .right:
-            let centerY = bar.minY + slot.iconCenter.y
+            let centerY = bar.minY + center.y
             let y = min(max(centerY - size.height / 2, inset), panelSize.height - size.height - inset)
             let frame = CGRect(x: bar.minX - gap - size.width, y: y, width: size.width, height: size.height)
             return (frame, CGRect(x: bar.minX - budGap - 14, y: centerY - 18, width: 14, height: 36))

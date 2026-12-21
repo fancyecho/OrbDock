@@ -136,6 +136,14 @@ struct PreferencesView: View {
     private var appearanceForm: some View {
         Form {
             Section {
+                DockPreview(settings: settings, appManager: appManager)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 6))
+            } footer: {
+                Text("在预览上移动鼠标可以试放大效果，点一下图标可以看湖面涟漪。")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            Section {
                 Picker("位置", selection: $settings.dockEdge) {
                     ForEach(DockEdge.allCases) { edge in
                         Text(edge.displayName).tag(edge)
@@ -155,6 +163,18 @@ struct PreferencesView: View {
                 }
 
                 Toggle("悬停时放大图标", isOn: $settings.magnifyOnHover)
+
+                LabeledContent("放大程度") {
+                    HStack(spacing: 10) {
+                        Slider(value: $settings.magnification, in: OrbDockSettings.magnificationRange)
+                            .frame(width: 180)
+                        Text(String(format: "%.2f×", 1 + settings.magnification))
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .frame(width: 44, alignment: .trailing)
+                    }
+                }
+                .disabled(!settings.magnifyOnHover)
 
                 Picker("液态玻璃风格", selection: $settings.appearanceTheme) {
                     ForEach(AppearanceTheme.allCases) { theme in
@@ -384,10 +404,14 @@ struct PreferencesView: View {
                 if settings.showBadges && !accessibility.isTrusted {
                     permissionHint("角标需要辅助功能权限。", action: accessibility.requestTrust)
                 }
+                Toggle("应用请求注意时弹跳提醒", isOn: $settings.showAttention)
+                if settings.showAttention && !accessibility.isTrusted {
+                    permissionHint("弹跳提醒需要辅助功能权限。", action: accessibility.requestTrust)
+                }
             } header: {
                 Text("窗口与通知")
             } footer: {
-                Text("在运行中的应用上停留片刻，它的窗口会从图标里长出来：点缩略图切换到那个窗口，悬停时左上角的红点可以直接关闭窗口。")
+                Text("在运行中的应用上停留片刻，它的窗口会从图标里长出来：点缩略图切换到那个窗口，悬停时左上角的红点可以直接关闭窗口。有应用等你处理时（比如弹出对话框、来电），它的图标会弹跳并亮起琥珀色光；Dock 隐藏时图标会从屏幕边缘探出来。")
             }
 
             Section {
@@ -482,7 +506,7 @@ struct PreferencesView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(systemDock.isSystemDockHidden ? "原生 macOS Dock 已隐藏" : "隐藏原生 macOS Dock")
                             .font(.system(size: 13.5, weight: .semibold))
-                        Text("让 OrbDock 完全接替 Dock：推压屏幕边缘时不会再弹出原生 Dock，随时可一键还原。")
+                        Text("让 OrbDock 完全接替 Dock：推压屏幕边缘时不会再弹出原生 Dock，原生 Dock 的图标也会缩到最小，应用请求注意时不再从屏幕边缘探出大图标。随时可一键还原。")
                             .font(.system(size: 11.5))
                             .foregroundColor(.secondary)
                     }
