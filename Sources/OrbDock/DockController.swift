@@ -93,6 +93,8 @@ final class DockController: ObservableObject {
     @Published private(set) var isUnderFullScreenApp = false
     /// Windows lie under the bar rather than bare desktop: see-through glass frosts over.
     @Published private(set) var isOverWindow = false
+    /// The tile chosen with the keyboard, which draws a focus ring.
+    @Published private(set) var keyboardSlot: DockSlotKind?
 
     let settings: OrbDockSettings
     let appManager: AppManager
@@ -132,6 +134,11 @@ final class DockController: ObservableObject {
     private var openTrayShowsHint = false
     /// What the file drag over a folder stack would do if dropped now.
     private var folderDropAction: FolderDrop.Action?
+    private var keyCatcher: DockKeyCatcher?
+    private var typeSelect = DockTypeSelect()
+    private var isClosingPopoverByKey = false
+    private var accessibilityTiles: [DockSlotKind: DockAccessibilityElement] = [:]
+    private var accessibilityCards: (strip: [WindowCardModel]?, elements: [DockAccessibilityElement]) = (nil, [])
     private let log = Logger(subsystem: "com.orbdock.app", category: "dock")
 
     private enum HoldReason: Hashable {
@@ -140,6 +147,7 @@ final class DockController: ObservableObject {
         case popover
         case drag
         case externalDrop
+        case keyboard
     }
 
     init(
@@ -641,6 +649,8 @@ final class DockController: ObservableObject {
             guard let self else { return }
             self.openStack = nil
             self.release(.popover)
+            // A file was opened, or the click went elsewhere: that is the end of it.
+            if !self.isClosingPopoverByKey { self.endKeyboard() }
         }
     }
 
@@ -722,9 +732,12 @@ final class DockController: ObservableObject {
         }
         updateStripPointer(at: point, isOverBar: inside)
         guard inside, dragState == nil, !holdReasons.contains(.contextMenu) else {
-            setHover(nil, mainOffset: nil)
+            // A nudge of the mouse elsewhere doesn't undo what the arrow keys chose.
+            if keyboardSlot == nil { setHover(nil, mainOffset: nil) }
             return
         }
+        // On the Dock itself the pointer takes over, and hides it again on leaving as usual.
+        endKeyboard()
         setHover(slot(atScreenPoint: point)?.kind, mainOffset: layout.mainOffset(of: barLocal(point)))
     }
 
@@ -734,13 +747,13 @@ final class DockController: ObservableObject {
         }
     }
 
-    private func setHover(_ slot: DockSlotKind?, mainOffset: CGFloat?) {
+    private func setHover(_ slot: DockSlotKind?, mainOffset: CGFloat?, byKeyboard: Bool = false) {
         if hoveredSlot != slot {
             if slot != nil { HapticsManager.shared.hoverTick() }
-            withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
+            withAnimation(DockMotion.track) {
                 hoveredSlot = slot
             }
-            hoverChangedForStrip(slot)
+            if !byKeyboard { hoverChangedForStrip(slot) }
         }
         if pointerMainOffset != mainOffset {
             pointerMainOffset = mainOffset
@@ -757,9 +770,216 @@ final class DockController: ObservableObject {
 
     // MARK: - Visibility
 
-    /// Hotkey: show the Dock in place, or tuck it away.
+    /// Hotkey: show the Dock in place and hand it the keyboard, or tuck it away. A Dock that is
+    /// always on screen just takes and gives back the keyboard.
     func toggleSummon() {
-        apply(engine.toggleSummon(at: Self.now))
+        if isUsingKeyboard {
+            leaveByKeyboard()
+            return
+        }
+        let decision = engine.toggleSummon(at: Self.now)
+        apply(decision)
+        if decision != .hide, isShown { beginKeyboard() }
+    }
+
+    // MARK: - Keyboard
+
+    private var isUsingKeyboard: Bool { holdReasons.contains(.keyboard) }
+
+    private func beginKeyboard() {
+        let catcher = keyCatcher ?? DockKeyCatcher()
+        keyCatcher = catcher
+        catcher.onKey = { [weak self] event in self?.handleKey(event) }
+        catcher.onLoseKeyboard = { [weak self] in
+            guard let self, self.isUsingKeyboard else { return }
+            self.endKeyboard()
+            self.apply(self.engine.outsideClick())
+        }
+        typeSelect.reset()
+        hold(.keyboard)
+        let glass = glassRectOnScreen()
+        catcher.take(at: CGPoint(x: glass.midX, y: glass.midY))
+    }
+
+    /// Gives the keyboard back to the app in front.
+    private func endKeyboard() {
+        guard isUsingKeyboard else { return }
+        if keyboardSlot != nil {
+            keyboardSlot = nil
+            setHover(nil, mainOffset: nil)
+        }
+        release(.keyboard)
+        keyCatcher?.orderOut(nil)
+    }
+
+    private func leaveByKeyboard() {
+        endKeyboard()
+        apply(engine.forceHide())
+    }
+
+    private func handleKey(_ event: NSEvent) {
+        guard let command = DockKeyCommand(
+            keyCode: Int(event.keyCode),
+            characters: event.charactersIgnoringModifiers ?? "",
+            modifiers: event.modifierFlags
+        ) else { return }
+        perform(command, modifiers: event.modifierFlags)
+    }
+
+    func perform(_ command: DockKeyCommand, modifiers: NSEvent.ModifierFlags = []) {
+        let kinds = layout.slots.map(\.kind)
+        guard isUsingKeyboard, !kinds.isEmpty else { return }
+        let current = keyboardSlot.flatMap(kinds.firstIndex)
+        // The first arrow lands on the app in use, so its neighbours are one press away.
+        let start = kinds.firstIndex { kind in kind.appID.flatMap(appManager.item)?.isActive ?? false } ?? 0
+
+        switch command {
+        case .previous: select(kinds[current.map { ($0 + kinds.count - 1) % kinds.count } ?? start])
+        case .next: select(kinds[current.map { ($0 + 1) % kinds.count } ?? start])
+        case .first: select(kinds[0])
+        case .last: select(kinds[kinds.count - 1])
+        case .type(let text):
+            let query = typeSelect.append(text, at: Self.now)
+            if let index = DockTypeSelect.match(query, in: kinds.map(searchNames)) { select(kinds[index]) }
+        case .dismiss:
+            if popover.isShown { closePopoverByKey() } else { leaveByKeyboard() }
+        case .open:
+            guard let kind = keyboardSlot else { return }
+            if kind.isStack {
+                isClosingPopoverByKey = true
+                toggleStack(kind)
+                isClosingPopoverByKey = false
+            } else {
+                endKeyboard()
+                performClick(on: kind, modifiers: modifiers)
+                apply(engine.forceHide())
+            }
+        }
+    }
+
+    private func select(_ kind: DockSlotKind) {
+        guard let slot = layout.slot(for: kind) else { return }
+        if popover.isShown, openStack != kind { closePopoverByKey() }
+        keyboardSlot = kind
+        setHover(kind, mainOffset: slot.mainCenter(vertical: layout.isVertical), byKeyboard: true)
+        let spoken = [title(of: kind), accessibilityValue(of: kind)].compactMap { $0 }.joined(separator: "，")
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [
+            .announcement: spoken, .priority: NSAccessibilityPriorityLevel.high.rawValue,
+        ])
+    }
+
+    private func closePopoverByKey() {
+        isClosingPopoverByKey = true
+        closePopover()
+        isClosingPopoverByKey = false
+    }
+
+    private func searchNames(for kind: DockSlotKind) -> [String] {
+        let fileName: String?
+        if let id = kind.appID {
+            fileName = appManager.item(withID: id)?.appURL.deletingPathExtension().lastPathComponent
+        } else {
+            fileName = kind.folderPath.map { ($0 as NSString).lastPathComponent }
+        }
+        return [title(of: kind), fileName].compactMap { $0 }
+    }
+
+    // MARK: - Names & Accessibility
+
+    /// A tile's name, for its label, VoiceOver and type-to-select.
+    func title(of kind: DockSlotKind) -> String? {
+        switch kind {
+        case .app(let id):
+            return appManager.item(withID: id)?.name
+        case .trayStack:
+            return "菜单栏应用 · \(appManager.trayItems.count)"
+        case .folder(let path):
+            guard path != DockPanelMetrics.externalFolderPlaceholderID else { return nil }
+            return FileManager.default.displayName(atPath: path)
+        case .trash:
+            return "废纸篓"
+        }
+    }
+
+    private func accessibilityValue(of kind: DockSlotKind) -> String? {
+        switch kind {
+        case .app(let id):
+            guard let item = appManager.item(withID: id) else { return nil }
+            return DockTileDescription.value(
+                for: item,
+                badge: settings.showBadges ? badges.badge(for: item) : nil,
+                isLaunching: appManager.launchingIDs.contains(id),
+                isRequestingAttention: settings.showAttention && attention.isRequesting(item)
+            )
+        case .folder: return "文件夹堆栈"
+        case .trash: return files.isTrashFull ? "有内容" : "空"
+        case .trayStack: return nil
+        }
+    }
+
+    /// The Dock's tiles as buttons for VoiceOver and other assistive technologies. A tile keeps its
+    /// element for as long as it is on the Dock, so VoiceOver's cursor stays put as others move.
+    func accessibilityTiles(in view: NSView) -> [DockAccessibilityElement] {
+        guard isShown else { return [] }
+        let kinds = layout.slots.map(\.kind).filter { title(of: $0) != nil }
+        accessibilityTiles = accessibilityTiles.filter { kinds.contains($0.key) }
+        return kinds.map { kind in
+            if let known = accessibilityTiles[kind] { return known }
+            let element = DockAccessibilityElement(parent: view, source: .init(
+                label: { [weak self] in self?.title(of: kind) },
+                value: { [weak self] in self?.accessibilityValue(of: kind) },
+                frame: { [weak self] in self?.layout.slot(for: kind).map { self?.screenRect(of: $0) ?? .zero } ?? .zero },
+                press: { [weak self] in self?.performClick(on: kind, modifiers: []) },
+                showMenu: { [weak self, weak view] in
+                    // Menus block until dismissed; let the assistive request return first.
+                    DispatchQueue.main.async {
+                        guard let self, let view, let slot = self.layout.slot(for: kind) else { return }
+                        self.showAccessibilityMenu(for: slot, in: view)
+                    }
+                }
+            ))
+            accessibilityTiles[kind] = element
+            return element
+        }
+    }
+
+    private func showAccessibilityMenu(for slot: DockSlot, in view: NSView) {
+        guard let window = view.window else { return }
+        let rect = screenRect(of: slot)
+        let point = window.convertPoint(fromScreen: CGPoint(x: rect.midX, y: rect.midY))
+        guard let event = NSEvent.mouseEvent(
+            with: .rightMouseDown, location: point, modifierFlags: [], timestamp: Self.now,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ) else { return }
+        showContextMenu(for: slot.kind, event: event, in: view)
+    }
+
+    /// The open window strip's previews as buttons.
+    func accessibilityWindowCards(in view: NSView) -> [DockAccessibilityElement] {
+        guard let strip = windowStrip, strip.phase == .open else {
+            accessibilityCards = (nil, [])
+            return []
+        }
+        if accessibilityCards.strip == strip.cards { return accessibilityCards.elements }
+        let elements = zip(strip.cards, strip.layout.cards).map { card, geometry in
+            let place: String?
+            switch card.location {
+            case .current: place = nil
+            case .minimized: place = "已最小化"
+            case .otherSpace: place = "在其他桌面"
+            }
+            return DockAccessibilityElement(parent: view, source: .init(
+                label: { card.title },
+                value: { place },
+                frame: { [weak self] in
+                    guard let self, let current = self.windowStrip else { return .zero }
+                    return self.panelRectToScreen(geometry.frame.offsetBy(dx: current.frame.minX, dy: current.frame.minY))
+                },
+                press: { [weak self] in self?.focusWindow(card, of: strip) }
+            ))
+        }
+        accessibilityCards = (strip.cards, elements)
+        return elements
     }
 
     private func apply(_ decision: VisibilityDecision) {
@@ -780,6 +1000,7 @@ final class DockController: ObservableObject {
             panel.orderFrontRegardless()
             HapticsManager.shared.expand()
         } else {
+            endKeyboard()
             closePopover()
             closeStrip(animated: false)
             badges.stop()
@@ -789,7 +1010,7 @@ final class DockController: ObservableObject {
         }
         if animated {
             let animation: Animation = shown
-                ? .spring(response: 0.34, dampingFraction: 0.82)
+                ? DockMotion.settle
                 : .easeIn(duration: 0.18)
             withAnimation(animation) { isShown = shown }
         } else {
@@ -892,7 +1113,9 @@ final class DockController: ObservableObject {
     }
 
     private func evaluateBackdrop() {
-        let over = WindowOverlapProbe.anyWindowLies(under: glassRectOnScreen())
+        // Reduce Transparency asks for the same calm ground wherever the Dock is.
+        let over = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            || WindowOverlapProbe.anyWindowLies(under: glassRectOnScreen())
         if over != isOverWindow { isOverWindow = over }
     }
 
@@ -930,6 +1153,7 @@ final class DockController: ObservableObject {
     // MARK: - Mouse Input From The Bar
 
     func mouseDown(event: NSEvent, in view: NSView) {
+        endKeyboard()
         let slot = slot(atScreenPoint: NSEvent.mouseLocation)
         if event.modifierFlags.contains(.control) {
             showContextMenu(for: slot?.kind, event: event, in: view)
@@ -1053,7 +1277,7 @@ final class DockController: ObservableObject {
             HapticsManager.shared.snap()
         }
 
-        withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+        withAnimation(DockMotion.settle) {
             dragState = state
             recomputeLayout()
         }
@@ -1090,7 +1314,7 @@ final class DockController: ObservableObject {
     }
 
     private func clearDrag() {
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+        withAnimation(DockMotion.settle) {
             dragState = nil
             recomputeLayout()
         }
@@ -1119,7 +1343,7 @@ final class DockController: ObservableObject {
                 isRemoving: false
             )
             if state != dragState {
-                withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                withAnimation(DockMotion.settle) {
                     dragState = state
                     dropTarget = nil
                     recomputeLayout()
@@ -1145,7 +1369,7 @@ final class DockController: ObservableObject {
                 isRemoving: false
             )
             if state != dragState {
-                withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                withAnimation(DockMotion.settle) {
                     dragState = state
                     dropTarget = nil
                     recomputeLayout()
@@ -1155,7 +1379,7 @@ final class DockController: ObservableObject {
         }
 
         if dragState != nil {
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+            withAnimation(DockMotion.settle) {
                 dragState = nil
                 recomputeLayout()
             }
@@ -1179,7 +1403,7 @@ final class DockController: ObservableObject {
         }
         let newTarget = operation.isEmpty ? nil : target
         if dropTarget != newTarget {
-            withAnimation(.spring(response: 0.2, dampingFraction: 0.8)) { dropTarget = newTarget }
+            withAnimation(DockMotion.track) { dropTarget = newTarget }
         }
         return operation
     }
@@ -1219,7 +1443,7 @@ final class DockController: ObservableObject {
     }
 
     func endExternalDrop() {
-        withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+        withAnimation(DockMotion.settle) {
             dropTarget = nil
             switch dragState?.source {
             case .externalApplication?, .externalFolder?:
@@ -1417,7 +1641,7 @@ final class DockController: ObservableObject {
             if existing.appID == appID {
                 state.hoveredCard = existing.hoveredCard.flatMap { $0 < state.cards.count ? $0 : nil }
             }
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
+            withAnimation(DockMotion.settle) {
                 windowStrip = state
             }
             return
@@ -1429,7 +1653,7 @@ final class DockController: ObservableObject {
         DispatchQueue.main.async { [weak self] in
             guard let self, var current = self.windowStrip, current.appID == appID, current.phase == .bud else { return }
             current.phase = .open
-            withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
+            withAnimation(DockMotion.flow) {
                 self.windowStrip = current
             }
         }
@@ -1488,7 +1712,7 @@ final class DockController: ObservableObject {
             if index != nil && index != strip.hoveredCard { HapticsManager.shared.hoverTick() }
             strip.hoveredCard = index
             strip.isHoveringClose = onClose
-            withAnimation(.spring(response: 0.2, dampingFraction: 0.85)) {
+            withAnimation(DockMotion.track) {
                 windowStrip = strip
             }
         }
@@ -1710,6 +1934,7 @@ final class DockController: ObservableObject {
     // MARK: - Context Menus
 
     private func showContextMenu(for kind: DockSlotKind?, event: NSEvent, in view: NSView) {
+        endKeyboard()
         closePopover()
         closeStrip(animated: false)
         let menu: NSMenu

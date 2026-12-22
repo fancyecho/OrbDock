@@ -49,14 +49,15 @@ struct DockSlot: Equatable {
 enum DockLayoutMetrics {
     /// Visual gap between the screen edge and the glass bar.
     static let edgeGap: CGFloat = 6
-    static let endPadding: CGFloat = 10
+    static let endPadding: CGFloat = 8
     /// Spacing that belongs to every app tile along the main axis.
     static let tileGap: CGFloat = 8
-    static let crossPadding: CGFloat = 9
+    static let crossPadding: CGFloat = 6
     /// Band between the icons and the screen edge that holds the running-state light.
     static let indicatorBand: CGFloat = 6
-    /// The running light's centre, measured out from the icon's frame.
-    static let lightDistance: CGFloat = crossPadding / 2 + 1.5
+    /// The running light's centre, measured out from the icon's frame: midway between the artwork
+    /// (which ends a little inside its frame) and the edge of the glass.
+    static let lightDistance: CGFloat = (crossPadding + indicatorBand) / 2 - 1.5
     static let dividerExtent: CGFloat = 15
     static let minimumIconSize: CGFloat = 16
     static let minimumLength: CGFloat = 72
@@ -166,6 +167,23 @@ struct DockLayout: Equatable {
     }
 
     // MARK: - Queries
+
+    /// Where a divider sits, centred on the icons rather than on the bar.
+    func dividerCenter(at offset: CGFloat) -> CGPoint {
+        let interiorCenter = DockLayoutMetrics.crossPadding + iconSize / 2
+        let cross = edge == .left ? thickness - interiorCenter : interiorCenter
+        return isVertical ? CGPoint(x: cross, y: offset) : CGPoint(x: offset, y: cross)
+    }
+
+    /// The strip of glass between a tile and the bar's outer edge, which its reflection fills.
+    func outerBand(of slot: DockSlot) -> CGFloat {
+        let half = slot.iconSize / 2
+        switch edge {
+        case .bottom: return size.height - (slot.iconCenter.y + half)
+        case .left: return slot.iconCenter.x - half
+        case .right: return size.width - (slot.iconCenter.x + half)
+        }
+    }
 
     func slot(at point: CGPoint) -> DockSlot? {
         slots.first { $0.frame.contains(point) }

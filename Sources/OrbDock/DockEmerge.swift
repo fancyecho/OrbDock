@@ -71,8 +71,7 @@ struct DockBarShape: InsettableShape {
 // MARK: - Motion
 
 enum DockEmergeMotion {
-    /// A little overshoot, so the glass swells past its size and settles like liquid.
-    static let grow = Animation.spring(response: 0.42, dampingFraction: 0.74)
+    static let grow = DockMotion.flow
     static let shrink = Animation.easeIn(duration: 0.2)
 
     static var reduceMotion: Bool {
@@ -96,7 +95,7 @@ private struct DockEmergeModifier: ViewModifier {
     func body(content: Content) -> some View {
         let still = DockEmergeMotion.reduceMotion
         content
-            .scaleEffect(isShown || still ? 1 : 0.55, anchor: edgeAnchor)
+            .scaleEffect(isShown || still ? 1 : 0.55, anchor: edge.anchor)
             .offset(isShown || still ? .zero : sink)
             .opacity(isShown ? 1 : 0)
             .animation(animation(still: still), value: isShown)
@@ -105,16 +104,8 @@ private struct DockEmergeModifier: ViewModifier {
     private func animation(still: Bool) -> Animation {
         if still { return .easeInOut(duration: 0.2) }
         return isShown
-            ? .spring(response: 0.36, dampingFraction: 0.72).delay(0.05 + order * 0.1)
+            ? DockMotion.flow.delay(0.05 + order * 0.1)
             : .easeIn(duration: 0.11)
-    }
-
-    private var edgeAnchor: UnitPoint {
-        switch edge {
-        case .bottom: return .bottom
-        case .left: return .leading
-        case .right: return .trailing
-        }
     }
 
     private var sink: CGSize {

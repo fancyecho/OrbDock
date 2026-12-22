@@ -59,12 +59,12 @@ struct WindowStripView: View {
         HStack(spacing: 6) {
             IconImage(image: appIcon, size: 16)
             Text(state.appName)
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(.dock(.body, .semibold))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
             Spacer(minLength: 6)
             Text("\(state.cards.count) 个窗口")
-                .font(.system(size: 11, weight: .medium))
+                .font(.dock(.caption, .medium))
                 .foregroundStyle(.primary.opacity(0.62))
         }
     }
@@ -114,11 +114,11 @@ private struct WindowCardView: View {
                 }
             }
             .scaleEffect(isHovered ? 1.03 : 1)
-            .animation(.spring(response: 0.22, dampingFraction: 0.8), value: isHovered)
+            .animation(DockMotion.track, value: isHovered)
             .animation(.easeOut(duration: 0.2), value: thumbnail != nil)
 
             Text(card.title)
-                .font(.system(size: 11, weight: isHovered ? .semibold : .medium))
+                .font(.dock(.caption, isHovered ? .semibold : .medium))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -149,7 +149,7 @@ private struct Chip: View {
             Image(systemName: systemImage)
                 .font(.system(size: 8, weight: .bold))
             Text(text)
-                .font(.system(size: 9.5, weight: .semibold))
+                .font(.dock(.caption, .semibold))
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 6)
@@ -172,7 +172,7 @@ private struct CloseWindowButton: View {
         .frame(width: WindowStripLayout.closeButtonSize, height: WindowStripLayout.closeButtonSize)
         .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
         .scaleEffect(isHighlighted ? 1.15 : 1)
-        .animation(.spring(response: 0.18, dampingFraction: 0.7), value: isHighlighted)
+        .animation(DockMotion.track, value: isHighlighted)
     }
 }
 
@@ -196,6 +196,11 @@ final class WindowStripInteractionView: NSView {
     weak var controller: DockController?
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .group }
+    override func accessibilityLabel() -> String? { "窗口预览" }
+    override func accessibilityChildren() -> [Any]? { controller?.accessibilityWindowCards(in: self) }
 
     override func mouseDown(with event: NSEvent) {
         // Claimed so the matching mouse-up is delivered here.

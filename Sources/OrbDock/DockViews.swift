@@ -84,7 +84,7 @@ struct DockRootView: View {
             }
         }
         .frame(width: panel.width, height: panel.height, alignment: .topLeading)
-        .animation(.spring(response: 0.3, dampingFraction: 0.86), value: layout)
+        .animation(DockMotion.settle, value: layout)
         .applyOrbColorScheme(settings.appearanceTheme)
     }
 
@@ -108,7 +108,7 @@ struct DockRootView: View {
                       morphID: Self.transientGlassID, in: glassNamespace)
             .overlay(WindowStripInteractionOverlay(controller: controller))
             .position(x: strip.frame.midX, y: strip.frame.midY)
-            .transition(transientTransition(anchor: edgeGrowAnchor))
+            .transition(transientTransition(anchor: settings.dockEdge.anchor))
         } else if let label = tooltip {
             DockTooltip(text: label.text, theme: theme, morphID: Self.transientGlassID, namespace: glassNamespace)
                 .frame(width: label.frameSize.width, height: label.frameSize.height, alignment: label.alignment)
@@ -123,14 +123,6 @@ struct DockRootView: View {
                           morphID: Self.transientGlassID, in: glassNamespace)
                 .position(x: strip.budFrame.midX, y: strip.budFrame.midY)
                 .transition(.opacity)
-        }
-    }
-
-    private var edgeGrowAnchor: UnitPoint {
-        switch settings.dockEdge {
-        case .bottom: return .bottom
-        case .left: return .leading
-        case .right: return .trailing
         }
     }
 
@@ -191,7 +183,7 @@ struct DockRootView: View {
               let kind = controller.hoveredSlot,
               controller.openStack != kind,
               let slot = controller.layout.slot(for: kind),
-              let text = title(for: kind) else { return nil }
+              let text = controller.title(of: kind) else { return nil }
 
         let bar = controller.barFrame
         let layout = controller.layout
@@ -227,20 +219,6 @@ struct DockRootView: View {
                 alignment: .trailing,
                 growAnchor: .trailing
             )
-        }
-    }
-
-    private func title(for kind: DockSlotKind) -> String? {
-        switch kind {
-        case .app(let id):
-            return appManager.item(withID: id)?.name
-        case .trayStack:
-            return "菜单栏应用 · \(appManager.trayItems.count)"
-        case .folder(let path):
-            guard path != DockPanelMetrics.externalFolderPlaceholderID else { return nil }
-            return FileManager.default.displayName(atPath: path)
-        case .trash:
-            return "废纸篓"
         }
     }
 
@@ -287,8 +265,17 @@ struct DockBarView: View {
                         order: DockEmergeGeometry.spreadOrder(mainCenter: offset, barLength: barLength),
                         edge: layout.edge
                     )
-                    .position(dividerCenter(offset: offset + magnifier.displacement(at: offset), layout: layout))
-                    .animation(Self.magnifySpring, value: magnifier.displacement(at: offset))
+                    .position(layout.dividerCenter(at: offset + magnifier.displacement(at: offset)))
+                    .animation(DockMotion.track, value: magnifier.displacement(at: offset))
+            }
+
+            // Beneath the tiles, so a badge stays whole.
+            if let focused = controller.keyboardSlot.flatMap(layout.slot(for:)) {
+                KeyboardFocusRing(iconSize: focused.iconSize)
+                    .scaleEffect(magnification(for: focused, layout: layout), anchor: layout.edge.anchor)
+                    .position(controller.displayedCenter(of: focused))
+                    .animation(DockMotion.track, value: focused.kind)
+                    .allowsHitTesting(false)
             }
 
             ForEach(layout.slots, id: \.kind) { slot in
@@ -303,18 +290,17 @@ struct DockBarView: View {
                         edge: layout.edge
                     )
                     .position(controller.displayedCenter(of: slot))
-                    .animation(Self.magnifySpring, value: magnifier.displacement(at: slot.mainCenter(vertical: layout.isVertical)))
+                    .animation(DockMotion.track, value: magnifier.displacement(at: slot.mainCenter(vertical: layout.isVertical)))
             }
         }
         .frame(width: layout.size.width, height: layout.size.height, alignment: .topLeading)
+        // The interaction layer describes the tiles; the pictures alone would say nothing.
+        .accessibilityHidden(true)
         .overlay(DockInteractionOverlay(controller: controller).padding(liftInsets(for: layout)))
     }
 
     /// The bar's glass. Hidden, it is a drop at the edge strip; revealing swells it into the bar
     /// (overshooting a little, like liquid), and hiding draws it back into the strip.
-    /// How tiles follow the pointer: quick enough to track it, soft enough not to jitter.
-    static let magnifySpring = Animation.spring(response: 0.2, dampingFraction: 0.82)
-
     private func glass(layout: DockLayout, isShown: Bool, magnifier: DockMagnifier) -> some View {
         // Magnified icons push the bar's ends outward; the glass stretches with them.
         let reach = magnifier.endExtension(length: layout.isVertical ? layout.size.height : layout.size.width)
@@ -330,7 +316,7 @@ struct DockBarView: View {
             .orbGlass(theme: settings.appearanceTheme, in: DockBarShape(), fallbackCornerRadius: cornerRadius(for: layout),
                       crystalWhenClear: true, isOverWindow: controller.isOverWindow)
             .position(x: rect.midX, y: rect.midY)
-            .animation(Self.magnifySpring, value: CGSize(width: reach.start, height: reach.end))
+            .animation(DockMotion.track, value: CGSize(width: reach.start, height: reach.end))
             .animation(isShown ? DockEmergeMotion.grow : DockEmergeMotion.shrink, value: isShown)
             // Visible at once when revealing; on hiding it fades only once it is nearly back
             // in the strip, where the edge hint takes over.
@@ -354,22 +340,16 @@ struct DockBarView: View {
         (layout.thickness * 0.42).rounded()
     }
 
-    private func dividerCenter(offset: CGFloat, layout: DockLayout) -> CGPoint {
-        let interiorCenter = DockLayoutMetrics.crossPadding + layout.iconSize / 2
-        let cross: CGFloat = layout.edge == .left ? layout.thickness - interiorCenter : interiorCenter
-        return layout.isVertical ? CGPoint(x: cross, y: offset) : CGPoint(x: offset, y: cross)
-    }
-
     @ViewBuilder
     private func tile(for slot: DockSlot, layout: DockLayout) -> some View {
         let scale = magnification(for: slot, layout: layout)
         let isPressed = controller.pressedSlot == slot.kind
         let isDropTarget = controller.dropTarget == slot.kind
-        let anchor = edgeAnchor(layout.edge)
+        let anchor = layout.edge.anchor
         let reflection = DockReflectionConfig(
             style: settings.reflectionStyle,
             edge: layout.edge,
-            band: reflectionBand(for: slot, layout: layout),
+            band: layout.outerBand(of: slot),
             scale: scale
         )
 
@@ -401,7 +381,7 @@ struct DockBarView: View {
                 reflection: reflection
             )
             .scaleEffect(scale, anchor: anchor)
-            .animation(.spring(response: 0.2, dampingFraction: 0.82), value: scale)
+            .animation(DockMotion.track, value: scale)
         case .folder(let path):
             if path == DockPanelMetrics.externalFolderPlaceholderID || path == controller.dragState?.draggedFolderPath {
                 Color.clear
@@ -417,7 +397,7 @@ struct DockBarView: View {
                     reflection: reflection
                 )
                 .scaleEffect(scale, anchor: anchor)
-                .animation(.spring(response: 0.2, dampingFraction: 0.82), value: scale)
+                .animation(DockMotion.track, value: scale)
             }
         case .trash:
             TrashTileView(
@@ -428,17 +408,7 @@ struct DockBarView: View {
                 reflection: reflection
             )
             .scaleEffect(scale, anchor: anchor)
-            .animation(.spring(response: 0.2, dampingFraction: 0.82), value: scale)
-        }
-    }
-
-    /// The strip of glass between a tile and the bar's outer edge, which its reflection fills.
-    private func reflectionBand(for slot: DockSlot, layout: DockLayout) -> CGFloat {
-        let half = slot.iconSize / 2
-        switch layout.edge {
-        case .bottom: return layout.size.height - (slot.iconCenter.y + half)
-        case .left: return slot.iconCenter.x - half
-        case .right: return layout.size.width - (slot.iconCenter.x + half)
+            .animation(DockMotion.track, value: scale)
         }
     }
 
@@ -446,17 +416,9 @@ struct DockBarView: View {
     private func magnification(for slot: DockSlot, layout: DockLayout) -> CGFloat {
         controller.magnifier.scale(at: slot.mainCenter(vertical: layout.isVertical))
     }
-
-    private func edgeAnchor(_ edge: DockEdge) -> UnitPoint {
-        switch edge {
-        case .bottom: return .bottom
-        case .left: return .leading
-        case .right: return .trailing
-        }
-    }
 }
 
-private struct DockDivider: View {
+struct DockDivider: View {
     let vertical: Bool
     let length: CGFloat
 
@@ -464,6 +426,20 @@ private struct DockDivider: View {
         Capsule()
             .fill(Color.primary.opacity(0.18))
             .frame(width: vertical ? length : 1, height: vertical ? 1 : length)
+    }
+}
+
+/// Marks the tile chosen with the keyboard, hugging the artwork rather than its frame.
+private struct KeyboardFocusRing: View {
+    let iconSize: CGFloat
+
+    var body: some View {
+        let artwork = iconSize * (1 - ReflectionGeometry.iconInset * 2)
+        let gap: CGFloat = 3
+        RoundedRectangle(cornerRadius: artwork * 0.27 + gap, style: .continuous)
+            .strokeBorder(Color.accentColor, lineWidth: 2.5)
+            .frame(width: artwork + gap * 2 + 5, height: artwork + gap * 2 + 5)
+            .frame(width: iconSize, height: iconSize)
     }
 }
 
@@ -499,14 +475,13 @@ struct AppTileView: View {
     @State private var ripples = 0
 
     var body: some View {
-        let isLake = reflection.resolvedStyle(rippleAvailable: DockShaders.library != nil) == .lake
         ZStack {
             IconImage(image: item.icon, size: iconSize)
                 .opacity(item.isHidden ? 0.5 : 1)
                 .brightness(isPressed ? -0.22 : 0)
                 // Before the reflection, so the reflection moves with the icon (mirrored).
                 .iconMotion(.attention, isActive: isRequestingAttention, size: iconSize, edge: edge)
-                .iconMotion(.float, isActive: isLaunching && isLake, size: iconSize, edge: edge)
+                .iconMotion(.float, isActive: isLaunching, size: iconSize, edge: edge)
                 .dockReflection(reflection, tileSize: iconSize, pulse: isPressed, wave: ripples)
                 .overlay {
                     if isDropTarget {
@@ -522,10 +497,10 @@ struct AppTileView: View {
                             .transition(.scale(scale: 0.4).combined(with: .opacity))
                     }
                 }
-                .animation(.spring(response: 0.3, dampingFraction: 0.6), value: badge)
+                .animation(DockMotion.pop, value: badge)
                 .scaleEffect(scale * (isDropTarget ? 1.12 : 1), anchor: anchor)
-                .animation(.spring(response: 0.2, dampingFraction: 0.82), value: scale)
-                .animation(.spring(response: 0.22, dampingFraction: 0.7), value: isDropTarget)
+                .animation(DockMotion.track, value: scale)
+                .animation(DockMotion.pop, value: isDropTarget)
 
             // Above the icon so the light sits on the reflection, like light on water.
             RunningLight(state: lightState, edge: edge, iconSize: iconSize)
@@ -596,16 +571,18 @@ struct RunningLight: View {
         let poolLength = iconSize * (isStrong ? 0.8 : 0.55)
 
         ZStack {
-            Ellipse()
-                .fill(
-                    RadialGradient(
-                        colors: [glowColor.opacity(poolOpacity), glowColor.opacity(0)],
-                        center: .center,
-                        startRadius: 0,
-                        endRadius: poolLength / 2
-                    )
-                )
-                .frame(width: vertical ? 12 : poolLength, height: vertical ? poolLength : 12)
+            // Falls off to nothing in every direction, so the pool has no edge of its own.
+            Rectangle()
+                .fill(EllipticalGradient(
+                    stops: [
+                        .init(color: glowColor.opacity(poolOpacity), location: 0),
+                        .init(color: glowColor.opacity(poolOpacity * 0.5), location: 0.4),
+                        .init(color: glowColor.opacity(poolOpacity * 0.12), location: 0.75),
+                        .init(color: glowColor.opacity(0), location: 1),
+                    ],
+                    center: .center
+                ))
+                .frame(width: vertical ? 14 : poolLength, height: vertical ? poolLength : 14)
 
             Capsule()
                 .fill(coreColor)
@@ -626,11 +603,10 @@ struct RunningLight: View {
                             .blur(radius: 1.5)
                     }
                 }
-                .shadow(color: glowColor.opacity(haloOpacity), radius: isStrong ? 4 : 2)
         }
         .opacity(state == .off ? 0 : (breathe ? 0.45 : 1))
         .scaleEffect(breathe ? 1.25 : 1)
-        .animation(.spring(response: 0.3, dampingFraction: 0.8), value: state)
+        .animation(DockMotion.settle, value: state)
         .onAppear { updateBreathing() }
         .onChange(of: state) { _, _ in updateBreathing() }
     }
@@ -657,23 +633,14 @@ struct RunningLight: View {
         }
     }
 
+    /// A glow reads as light in the dark; in the light it reads as a smudge, so there only colour glows.
     private var poolOpacity: Double {
         switch state {
         case .off: return 0
-        case .active, .attention: return isDark ? 0.42 : 0.30
-        case .launching: return isDark ? 0.36 : 0.26
+        case .active, .attention: return isDark ? 0.62 : 0.50
+        case .launching: return isDark ? 0.48 : 0.36
         case .running: return isDark ? 0.16 : 0.05
         case .hidden: return isDark ? 0.08 : 0.03
-        }
-    }
-
-    /// A glow reads as light in the dark; in the light it reads as a smudge, so only colour glows.
-    private var haloOpacity: Double {
-        switch state {
-        case .active, .attention: return 0.7
-        case .launching: return 0.45
-        case .running, .hidden: return isDark ? 0.35 : 0
-        case .off: return 0
         }
     }
 
@@ -723,6 +690,8 @@ private struct TrayStackTileView: View {
     let isPressed: Bool
     let reflection: DockReflectionConfig
 
+    @Environment(\.colorScheme) private var colorScheme
+
     private enum Cell: Identifiable {
         case icon(DockItem)
         case overflow(Int)
@@ -736,7 +705,8 @@ private struct TrayStackTileView: View {
     }
 
     var body: some View {
-        let wellSize = iconSize * 0.9
+        // As large as the artwork of an app icon, so it sits on the same lines as its neighbours.
+        let wellSize = iconSize * (1 - ReflectionGeometry.iconInset * 2)
         let corner = wellSize * 0.27
         ZStack {
             RoundedRectangle(cornerRadius: corner, style: .continuous)
@@ -749,7 +719,7 @@ private struct TrayStackTileView: View {
         .frame(width: iconSize, height: iconSize)
         .brightness(isPressed ? -0.15 : 0)
         .animation(.easeOut(duration: 0.18), value: isOpen)
-        .dockReflection(reflection, tileSize: iconSize, contentInset: (1 - 0.9) / 2, pulse: isPressed)
+        .dockReflection(reflection, tileSize: iconSize, pulse: isPressed)
     }
 
     @ViewBuilder
@@ -789,11 +759,13 @@ private struct TrayStackTileView: View {
             Text("+\(count)")
                 .font(.system(size: size * 0.42, weight: .semibold, design: .rounded))
                 .monospacedDigit()
-                .foregroundStyle(.primary.opacity(0.78))
+                .foregroundStyle(.primary.opacity(0.85))
                 .frame(width: size, height: size)
+                // Its own ground, like the icons beside it: the count must not depend on whatever
+                // the glass happens to lie over.
                 .background(
                     RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-                        .fill(Color.primary.opacity(0.1))
+                        .fill(colorScheme == .dark ? Color.black.opacity(0.42) : Color.white.opacity(0.62))
                 )
         }
     }
@@ -829,7 +801,7 @@ private struct FolderStackTileView: View {
         let arrival = files.arrival(for: path)
         let arrivalSerial = arrival?.serial ?? 0
         let progress = arrivalSerial != droppedSerial ? 0 : dropProgress
-        let anchor = edgeAnchor
+        let anchor = reflection.edge.anchor
         ZStack {
             if displayMode == .folder || recent.isEmpty {
                 IconImage(image: files.folderIcon(for: path), size: iconSize)
@@ -856,7 +828,7 @@ private struct FolderStackTileView: View {
         }
         .frame(width: iconSize, height: iconSize)
         .brightness(isPressed ? -0.2 : 0)
-        .animation(.spring(response: 0.3, dampingFraction: 0.78), value: isOpen)
+        .animation(DockMotion.settle, value: isOpen)
         .keyframeAnimator(initialValue: CGFloat(1), trigger: arrivalSerial) { content, scale in
             content.scaleEffect(scale, anchor: anchor)
         } keyframes: { _ in
@@ -869,7 +841,7 @@ private struct FolderStackTileView: View {
         }
         .dockReflection(reflection, tileSize: iconSize, pulse: isPressed, wave: arrivalSerial)
         .scaleEffect(isDropTarget ? 1.12 : 1, anchor: anchor)
-        .animation(.spring(response: 0.22, dampingFraction: 0.7), value: isDropTarget)
+        .animation(DockMotion.pop, value: isDropTarget)
         .onChange(of: arrivalSerial) { _, serial in
             startDrop(serial)
         }
@@ -885,7 +857,7 @@ private struct FolderStackTileView: View {
         guard !DockEmergeMotion.reduceMotion else { return }
         // Next turn of the run loop, so the raised position is drawn before the fall begins.
         DispatchQueue.main.async {
-            withAnimation(.spring(response: 0.42, dampingFraction: 0.62)) {
+            withAnimation(DockMotion.flow) {
                 dropProgress = 1
             }
         }
@@ -911,14 +883,6 @@ private struct FolderStackTileView: View {
         case .bottom: return CGSize(width: 0, height: -distance)
         case .left: return CGSize(width: distance, height: 0)
         case .right: return CGSize(width: -distance, height: 0)
-        }
-    }
-
-    private var edgeAnchor: UnitPoint {
-        switch reflection.edge {
-        case .bottom: return .bottom
-        case .left: return .leading
-        case .right: return .trailing
         }
     }
 }
@@ -958,7 +922,7 @@ private struct TrashTileView: View {
             .brightness(isPressed ? -0.2 : 0)
             .dockReflection(reflection, tileSize: iconSize, pulse: isPressed)
             .scaleEffect(isDropTarget ? 1.12 : 1)
-            .animation(.spring(response: 0.22, dampingFraction: 0.7), value: isDropTarget)
+            .animation(DockMotion.pop, value: isDropTarget)
     }
 
     private var trashIcon: NSImage {
@@ -988,7 +952,7 @@ struct DockTooltip: View {
 
     var body: some View {
         Text(text)
-            .font(.system(size: 12.5, weight: .semibold))
+            .font(.dock(.body, .semibold))
             .foregroundStyle(.primary)
             .lineLimit(1)
             .padding(.horizontal, 12)
@@ -1034,7 +998,7 @@ private struct FloatingDragIcon: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.9)))
             }
         }
-        .animation(.spring(response: 0.24, dampingFraction: 0.8), value: isRemoving)
+        .animation(DockMotion.settle, value: isRemoving)
     }
 }
 
@@ -1071,6 +1035,15 @@ final class DockInteractionView: NSView {
 
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    // MARK: Accessibility
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .toolbar }
+    override func accessibilityLabel() -> String? { "Dock" }
+    override func accessibilityChildren() -> [Any]? { controller?.accessibilityTiles(in: self) }
+
+    // MARK: Mouse
 
     override func mouseDown(with event: NSEvent) {
         controller?.mouseDown(event: event, in: self)

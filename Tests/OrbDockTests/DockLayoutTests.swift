@@ -107,6 +107,25 @@ final class DockLayoutTests: XCTestCase {
         XCTAssertEqual(right.slots[0].iconCenter.x, m.crossPadding + 24, accuracy: 0.001)
     }
 
+    func testTheRunningLightSitsMidwayBetweenArtworkAndGlassEdge() {
+        for iconSize in [36, 56, 72] as [CGFloat] {
+            let layout = DockLayout.make(input(iconSize: iconSize))
+            let band = layout.outerBand(of: layout.slots[0])
+            let toArtwork = DockLayoutMetrics.lightDistance + iconSize * ReflectionGeometry.iconInset
+            let toEdge = band - DockLayoutMetrics.lightDistance
+            XCTAssertEqual(toArtwork, toEdge, accuracy: 4, "\(iconSize) pt")
+            XCTAssertGreaterThan(toEdge, 5)
+        }
+    }
+
+    func testTheOuterBandIsTheSameOnEveryEdge() {
+        let bands = DockEdge.allCases.map { edge -> CGFloat in
+            let layout = DockLayout.make(input(edge: edge))
+            return layout.outerBand(of: layout.slots[0])
+        }
+        XCTAssertEqual(Set(bands), [DockLayoutMetrics.crossPadding + DockLayoutMetrics.indicatorBand])
+    }
+
     func testTrayCollapsesIntoOneFullSizeTile() {
         let many = DockLayout.make(input(tray: (0..<12).map { "tray\($0)" }))
         let trayTiles = many.slots.filter { $0.section == .tray }

@@ -38,7 +38,6 @@ struct OrbGlassModifier<S: InsettableShape>: ViewModifier {
     /// Windows lie under the crystal: it frosts over so their text doesn't run through the icons.
     var isOverWindow = false
 
-    @ObservedObject private var settings = OrbDockSettings.shared
     @Environment(\.colorScheme) private var colorScheme
 
     @ViewBuilder
@@ -50,14 +49,10 @@ struct OrbGlassModifier<S: InsettableShape>: ViewModifier {
                         FrostingGlass(frost: isOverWindow ? 1 : 0)
                             .animation(.easeInOut(duration: 0.25), value: isOverWindow)
                     }
-                    .overlay {
-                        if settings.softenGlassRim {
-                            rimSoftener
-                        }
-                    }
+                    .overlay { rimSoftener }
             } else {
                 content.background {
-                    CrystalGlass(shape: shape, softRim: settings.softenGlassRim, isFrosted: isOverWindow)
+                    CrystalGlass(shape: shape, isFrosted: isOverWindow)
                 }
             }
         } else if #available(macOS 26.0, *) {
@@ -72,11 +67,7 @@ struct OrbGlassModifier<S: InsettableShape>: ViewModifier {
                         .glassEffect(resolvedGlass, in: shape)
                 }
             }
-            .overlay {
-                if settings.softenGlassRim {
-                    rimSoftener
-                }
-            }
+            .overlay { rimSoftener }
         } else {
             content
                 .background(
@@ -92,26 +83,30 @@ struct OrbGlassModifier<S: InsettableShape>: ViewModifier {
         }
     }
 
-    /// Liquid Glass offers no control over its specular strength, so a hairline of shade along
-    /// the inside of the edge — strongest at the top, where the highlight is brightest — takes
-    /// the glare off without hiding the glass.
+    /// On macOS 26 Liquid Glass draws a glaring specular rim, with no control over its strength. A
+    /// hairline of shade along the inside of the edge — strongest at the top, where the highlight
+    /// is brightest — takes the glare off without hiding the glass. It must stay no wider than the
+    /// highlight itself: anything wider reads as a grey outline.
     ///
-    /// It must stay no wider than the highlight itself: anything wider reads as a grey outline,
-    /// which on a panel the size of a stack looks like a thick frame.
+    /// macOS 27 darkens the edge itself, and there the same hairline is a pencil line around the
+    /// glass, so it gets none.
+    @ViewBuilder
     private var rimSoftener: some View {
-        let isDark = colorScheme == .dark || theme == .darkGlass
-        let top = isDark ? 0.26 : 0.07
-        let bottom = isDark ? 0.10 : 0.02
-        return shape
-            .strokeBorder(
-                LinearGradient(
-                    colors: [Color.black.opacity(top), Color.black.opacity(bottom)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                ),
-                lineWidth: 0.8
-            )
-            .allowsHitTesting(false)
+        if #unavailable(macOS 27.0) {
+            let isDark = colorScheme == .dark || theme == .darkGlass
+            let top = isDark ? 0.26 : 0.07
+            let bottom = isDark ? 0.10 : 0.02
+            shape
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [Color.black.opacity(top), Color.black.opacity(bottom)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.8
+                )
+                .allowsHitTesting(false)
+        }
     }
 
     @available(macOS 26.0, *)
@@ -316,8 +311,6 @@ private struct FrostingGlass: View, Animatable {
 /// stays crisp behind the icons.
 struct CrystalGlass<S: InsettableShape>: View {
     let shape: S
-    /// Follows "柔化玻璃边缘高光": a quieter rim.
-    let softRim: Bool
     /// Over windows the wash thickens until their text no longer shows through.
     var isFrosted = false
 
@@ -325,7 +318,7 @@ struct CrystalGlass<S: InsettableShape>: View {
 
     var body: some View {
         let isDark = colorScheme == .dark
-        let rim = softRim ? 0.6 : 0.85
+        let rim = 0.6
         ZStack {
             shape.fill(.ultraThinMaterial)
                 .opacity(isFrosted ? 1 : (isDark ? 0.6 : 0.5))

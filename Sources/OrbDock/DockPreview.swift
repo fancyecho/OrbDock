@@ -26,7 +26,7 @@ struct DockPreview: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let layout = previewLayout(width: geometry.size.width)
+            let layout = previewLayout(in: geometry.size)
             let bar = barFrame(layout: layout, in: geometry.size)
             ZStack(alignment: .topLeading) {
                 backdrop
@@ -38,8 +38,8 @@ struct DockPreview: View {
             .contentShape(Rectangle())
             .onContinuousHover { phase in
                 switch phase {
-                case .active(let location) where bar.insetBy(dx: 0, dy: -interiorLift(layout)).contains(location):
-                    pointer = location.x - bar.minX
+                case .active(let location) where hoverArea(bar, layout).contains(location):
+                    pointer = layout.isVertical ? location.y - bar.minY : location.x - bar.minX
                 default:
                     pointer = nil
                 }
@@ -48,7 +48,7 @@ struct DockPreview: View {
                 press(at: location, layout: layout, bar: bar)
             }
         }
-        .frame(height: Self.height(iconSize: settings.iconSize, magnification: settings.effectiveMagnification))
+        .frame(height: Self.height(edge: settings.dockEdge, iconSize: settings.iconSize, magnification: settings.effectiveMagnification))
         .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
@@ -59,11 +59,28 @@ struct DockPreview: View {
         .accessibilityLabel("Dock 外观预览")
     }
 
-    /// Tall enough for the bar, its magnified icons and a little sky.
-    static func height(iconSize: Double, magnification: CGFloat) -> CGFloat {
-        let thickness = DockLayoutMetrics.thickness(forIconSize: CGFloat(iconSize))
-        let lift = CGFloat(iconSize) * (magnification + 0.02)
-        return max(140, thickness + DockLayoutMetrics.edgeGap + lift + 28)
+    /// Tall enough for the bar, its magnified icons and a little sky; beside the screen, for a
+    /// few icons one above the other.
+    static func height(edge: DockEdge, iconSize: Double, magnification: CGFloat) -> CGFloat {
+        let icon = CGFloat(iconSize)
+        guard edge == .bottom else {
+            let m = DockLayoutMetrics.self
+            let extent = icon + m.tileGap
+            return CGFloat(sideTiles) * extent + m.endPadding * 2 + m.dividerExtent
+                + stretch(extent: extent, magnification: magnification) + margin * 2
+        }
+        let lift = icon * (magnification + 0.02)
+        return max(140, DockLayoutMetrics.thickness(forIconSize: icon) + DockLayoutMetrics.edgeGap + lift + 28)
+    }
+
+    private static let sideTiles = 3
+    /// Clear space kept beyond each end of the bar.
+    private static let margin: CGFloat = 16
+
+    /// Room for the bar to stretch when hovered: each end moves out by up to amount × reach / 2
+    /// (see DockMagnifier).
+    private static func stretch(extent: CGFloat, magnification: CGFloat) -> CGFloat {
+        magnification * extent * DockMagnifier.reachInTiles
     }
 
     // MARK: Backdrop
@@ -93,14 +110,21 @@ struct DockPreview: View {
     // MARK: Bar
 
     private func previewBar(layout: DockLayout) -> some View {
+        let vertical = layout.isVertical
         let magnifier = DockMagnifier(
             amount: settings.effectiveMagnification,
             reach: layout.tileExtent * DockMagnifier.reachInTiles,
             pointer: pointer
         )
-        let reach = magnifier.endExtension(length: layout.size.width)
-        let glass = CGRect(x: reach.start, y: 0, width: layout.size.width - reach.start + reach.end, height: layout.size.height)
+        let reach = magnifier.endExtension(length: layout.length)
+        let glass = vertical
+            ? CGRect(x: 0, y: reach.start, width: layout.thickness, height: layout.length - reach.start + reach.end)
+            : CGRect(x: reach.start, y: 0, width: layout.length - reach.start + reach.end, height: layout.thickness)
         let items = Dictionary(sampleItems.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        /// Puts a point at rest where the magnification pushes it.
+        func moved(_ point: CGPoint, by shift: CGFloat) -> CGPoint {
+            vertical ? CGPoint(x: point.x, y: point.y + shift) : CGPoint(x: point.x + shift, y: point.y)
+        }
 
         return ZStack(alignment: .topLeading) {
             // Only the glass in the container: anything else in it renders blurred beneath it.
@@ -110,28 +134,28 @@ struct DockPreview: View {
                     .orbGlass(theme: settings.appearanceTheme, in: DockBarShape(), fallbackCornerRadius: layout.thickness * 0.42,
                               crystalWhenClear: true)
                     .position(x: glass.midX, y: glass.midY)
-                    .animation(DockBarView.magnifySpring, value: CGSize(width: reach.start, height: reach.end))
+                    .animation(DockMotion.track, value: CGSize(width: reach.start, height: reach.end))
             }
             .frame(width: layout.size.width, height: layout.size.height, alignment: .topLeading)
 
             ForEach(Array(layout.dividerOffsets.enumerated()), id: \.offset) { _, offset in
-                Capsule()
-                    .fill(Color.primary.opacity(0.18))
-                    .frame(width: 1, height: layout.iconSize * 0.62)
-                    .position(x: offset + magnifier.displacement(at: offset), y: DockLayoutMetrics.crossPadding + layout.iconSize / 2)
-                    .animation(DockBarView.magnifySpring, value: magnifier.displacement(at: offset))
+                let shift = magnifier.displacement(at: offset)
+                DockDivider(vertical: vertical, length: layout.iconSize * 0.62)
+                    .position(moved(layout.dividerCenter(at: offset), by: shift))
+                    .animation(DockMotion.track, value: shift)
             }
 
             ForEach(layout.slots, id: \.kind) { slot in
                 if let id = slot.kind.appID, let item = items[id] {
-                    let scale = magnifier.scale(at: slot.iconCenter.x)
-                    let shift = magnifier.displacement(at: slot.iconCenter.x)
+                    let main = slot.mainCenter(vertical: vertical)
+                    let scale = magnifier.scale(at: main)
+                    let shift = magnifier.displacement(at: main)
                     AppTileView(
                         item: item,
                         iconSize: slot.iconSize,
-                        edge: .bottom,
+                        edge: layout.edge,
                         scale: scale,
-                        anchor: .bottom,
+                        anchor: layout.edge.anchor,
                         isPressed: pressedID == id,
                         isDropTarget: false,
                         isLaunching: false,
@@ -139,14 +163,14 @@ struct DockPreview: View {
                         badge: nil,
                         reflection: DockReflectionConfig(
                             style: settings.reflectionStyle,
-                            edge: .bottom,
-                            band: layout.size.height - (slot.iconCenter.y + slot.iconSize / 2),
+                            edge: layout.edge,
+                            band: layout.outerBand(of: slot),
                             scale: scale
                         )
                     )
                     .frame(width: slot.iconSize, height: slot.iconSize)
-                    .position(x: slot.iconCenter.x + shift, y: slot.iconCenter.y)
-                    .animation(DockBarView.magnifySpring, value: shift)
+                    .position(moved(slot.iconCenter, by: shift))
+                    .animation(DockMotion.track, value: shift)
                 }
             }
         }
@@ -162,45 +186,49 @@ struct DockPreview: View {
         return Array(own.prefix(Self.maxTiles))
     }
 
-    private func previewLayout(width: CGFloat) -> DockLayout {
-        let items = sampleItems
+    private func previewLayout(in size: CGSize) -> DockLayout {
+        let edge = settings.dockEdge
         let iconSize = CGFloat(settings.iconSize)
         let extent = iconSize + DockLayoutMetrics.tileGap
-        // Leave room for the bar to stretch when hovered (each end moves out by up to
-        // amount × reach / 2, see DockMagnifier).
-        let stretch = settings.effectiveMagnification * extent * DockMagnifier.reachInTiles
-        let room = width - 32 - stretch - DockLayoutMetrics.endPadding * 2 - DockLayoutMetrics.dividerExtent
-        let fitting = Int(room / extent)
-        let shown = Array(items.prefix(max(3, fitting)))
-        let pinned = shown.filter(\.isPinned).map(\.id)
-        let running = shown.filter { !$0.isPinned }.map(\.id)
+        let length = (edge.isVertical ? size.height : size.width) - Self.margin * 2
+            - Self.stretch(extent: extent, magnification: settings.effectiveMagnification)
+        let room = length - DockLayoutMetrics.endPadding * 2 - DockLayoutMetrics.dividerExtent
+        let shown = Array(sampleItems.prefix(max(3, Int((room / extent).rounded(.toNearestOrAwayFromZero)))))
         return DockLayout.make(DockLayoutInput(
-            edge: .bottom,
+            edge: edge,
             iconSize: iconSize,
-            pinnedIDs: pinned,
-            runningIDs: running,
+            pinnedIDs: shown.filter(\.isPinned).map(\.id),
+            runningIDs: shown.filter { !$0.isPinned }.map(\.id),
             trayIDs: [],
             folderIDs: [],
             showTrash: false,
-            maxLength: width - 32 - stretch
+            maxLength: length
         ))
     }
 
     private func barFrame(layout: DockLayout, in size: CGSize) -> CGRect {
-        CGRect(
-            x: (size.width - layout.size.width) / 2,
-            y: size.height - DockLayoutMetrics.edgeGap - layout.size.height,
-            width: layout.size.width,
-            height: layout.size.height
-        )
+        let gap = DockLayoutMetrics.edgeGap
+        let origin: CGPoint
+        switch layout.edge {
+        case .bottom: origin = CGPoint(x: (size.width - layout.size.width) / 2, y: size.height - gap - layout.size.height)
+        case .left: origin = CGPoint(x: gap, y: (size.height - layout.size.height) / 2)
+        case .right: origin = CGPoint(x: size.width - gap - layout.size.width, y: (size.height - layout.size.height) / 2)
+        }
+        return CGRect(origin: origin, size: layout.size)
     }
 
-    private func interiorLift(_ layout: DockLayout) -> CGFloat {
-        layout.iconSize * (settings.effectiveMagnification + 0.02)
+    /// The bar and the space its magnified icons grow into.
+    private func hoverArea(_ bar: CGRect, _ layout: DockLayout) -> CGRect {
+        let lift = layout.iconSize * (settings.effectiveMagnification + 0.02)
+        return layout.isVertical ? bar.insetBy(dx: -lift, dy: 0) : bar.insetBy(dx: 0, dy: -lift)
     }
 
     private func press(at location: CGPoint, layout: DockLayout, bar: CGRect) {
-        let local = CGPoint(x: location.x - bar.minX, y: min(max(location.y - bar.minY, 1), layout.thickness - 1))
+        guard hoverArea(bar, layout).contains(location) else { return }
+        func clamped(_ value: CGFloat) -> CGFloat { min(max(value, 1), layout.thickness - 1) }
+        let local = layout.isVertical
+            ? CGPoint(x: clamped(location.x - bar.minX), y: location.y - bar.minY)
+            : CGPoint(x: location.x - bar.minX, y: clamped(location.y - bar.minY))
         guard let id = layout.slot(at: local)?.kind.appID else { return }
         pressedID = id
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {

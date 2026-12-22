@@ -33,11 +33,11 @@ enum DockPopoverPlacement {
     }
 
     /// The side of the panel that faces the Dock.
-    static func dockSide(_ edge: DockEdge) -> (anchor: UnitPoint, alignment: Alignment) {
+    static func dockSide(_ edge: DockEdge) -> Alignment {
         switch edge {
-        case .bottom: return (.bottom, .bottom)
-        case .left: return (.leading, .leading)
-        case .right: return (.trailing, .trailing)
+        case .bottom: return .bottom
+        case .left: return .leading
+        case .right: return .trailing
         }
     }
 }
@@ -68,7 +68,6 @@ final class DockPopoverController {
 
         placement = (anchor, edge, screen.visibleFrame)
         let frame = windowFrame(for: size, anchor: anchor, edge: edge, visible: screen.visibleFrame)
-        let dockSide = DockPopoverPlacement.dockSide(edge)
 
         let panel = DockPanel(
             contentRect: frame,
@@ -88,11 +87,11 @@ final class DockPopoverController {
         presentation.isPresented = false
         // Held against the Dock's side of the window: if the content changes size before the window
         // does, it still never drifts away from the Dock.
-        let root = PopoverContainer(presentation: presentation, anchor: dockSide.anchor) {
+        let root = PopoverContainer(presentation: presentation, anchor: edge.anchor) {
             content
         }
         .padding(Self.shadowMargin)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: dockSide.alignment)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: DockPopoverPlacement.dockSide(edge))
 
         let hosting = FirstMouseHostingView(rootView: root)
         hosting.sizingOptions = []
@@ -102,7 +101,7 @@ final class DockPopoverController {
         self.panel = panel
 
         DispatchQueue.main.async { [presentation] in
-            withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+            withAnimation(DockMotion.settle) {
                 presentation.isPresented = true
             }
         }
@@ -162,6 +161,7 @@ struct StackGrid<Item: Identifiable, Cell: View, Menu: View>: View {
     let columns: Int
     let cellSize: CGSize
     let onActivate: (Item) -> Void
+    let label: (Item) -> String
     @ViewBuilder let cell: (Item, Bool) -> Cell
     @ViewBuilder let menu: (Item) -> Menu
 
@@ -188,6 +188,10 @@ struct StackGrid<Item: Identifiable, Cell: View, Menu: View>: View {
                     .contentShape(Rectangle())
                     .onTapGesture { onActivate(item) }
                     .contextMenu { menu(item) }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(label(item))
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { onActivate(item) }
                     .position(center(of: index))
             }
         }
@@ -203,7 +207,7 @@ struct StackGrid<Item: Identifiable, Cell: View, Menu: View>: View {
             }
             guard newID != hoveredID else { return }
             let gliding = newID != nil && hoveredID != nil
-            withAnimation(gliding ? .spring(response: 0.2, dampingFraction: 0.86) : .easeOut(duration: 0.12)) {
+            withAnimation(gliding ? DockMotion.track : .easeOut(duration: 0.12)) {
                 hoveredID = newID
             }
         }
@@ -296,10 +300,10 @@ private struct PanelHeaderButton: View {
         HStack(spacing: 4) {
             if let title {
                 Text(title)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.dock(.body, .medium))
             }
             Image(systemName: systemImage)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.dock(.caption, .semibold))
         }
         .foregroundStyle(.primary)
         .padding(.horizontal, title == nil ? 7 : 10)
@@ -309,6 +313,10 @@ private struct PanelHeaderButton: View {
         .onHover { isHovered = $0 }
         .onTapGesture(perform: action)
         .help(help)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(help)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { action() }
     }
 }
 
@@ -345,7 +353,7 @@ struct FolderStackView: View {
             HStack(spacing: 8) {
                 IconImage(image: files.folderIcon(for: folder.path), size: 18)
                 Text(folder.displayName)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.dock(.body, .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Spacer(minLength: 8)
@@ -356,7 +364,7 @@ struct FolderStackView: View {
 
             if entries.isEmpty {
                 Text("“\(folder.displayName)”是空的")
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.dock(.body, .medium))
                     .foregroundStyle(.primary.opacity(0.7))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -366,6 +374,7 @@ struct FolderStackView: View {
                         columns: Self.columns,
                         cellSize: Self.cellSize,
                         onActivate: onOpen,
+                        label: \.name,
                         cell: { entry, isHovered in
                             FileCell(entry: entry, files: files, isHovered: isHovered)
                         },
@@ -410,7 +419,7 @@ private struct FileCell: View {
             .frame(width: 56, height: 56)
             // A constant weight: bolding on hover re-wraps two-line names under the pointer.
             Text(FileLabel.wrappable(entry.name))
-                .font(.system(size: 11, weight: .medium))
+                .font(.dock(.caption, .medium))
                 .foregroundStyle(.primary.opacity(isHovered ? 1 : 0.88))
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
@@ -470,7 +479,7 @@ struct TrayStackView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Text("菜单栏应用")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.dock(.body, .semibold))
                 Text("\(items.count)")
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
                     .monospacedDigit()
@@ -486,7 +495,7 @@ struct TrayStackView: View {
 
             if items.isEmpty {
                 Text("现在没有在后台运行的菜单栏应用")
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.dock(.body, .medium))
                     .foregroundStyle(.primary.opacity(0.7))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -496,6 +505,7 @@ struct TrayStackView: View {
                         columns: Self.columnCount(for: items.count),
                         cellSize: Self.cellSize,
                         onActivate: onOpenMenu,
+                        label: \.name,
                         cell: { item, isHovered in
                             TrayCell(item: item, isHovered: isHovered)
                         },
@@ -518,7 +528,7 @@ struct TrayStackView: View {
 
             if showsHint {
                 Text("点按打开菜单栏菜单 · 右键查看更多 · 常用的可以固定到 Dock")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.dock(.caption, .medium))
                     .foregroundStyle(.primary.opacity(0.5))
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
@@ -542,7 +552,7 @@ private struct TrayCell: View {
             IconImage(image: item.icon, size: 40)
                 .shadow(color: .black.opacity(0.14), radius: 3, y: 1.5)
             Text(item.name)
-                .font(.system(size: 11, weight: .medium))
+                .font(.dock(.caption, .medium))
                 .foregroundStyle(.primary.opacity(isHovered ? 1 : 0.85))
                 .lineLimit(1)
                 .truncationMode(.tail)

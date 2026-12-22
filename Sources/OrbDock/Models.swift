@@ -68,7 +68,7 @@ enum VisibilityPolicy: String, CaseIterable, Identifiable {
     var detail: String {
         switch self {
         case .autoHide:
-            return "平时隐藏，推压屏幕边缘时出现；离开后按下方的保留时长收起，在别处点击或开始打字会立即收起。"
+            return "平时隐藏，推压屏幕边缘时出现；光标离开后保留片刻再收起，在别处点击或开始打字会立即收起。"
         case .smartHide:
             return "没有窗口挡住 Dock 时一直显示；当前应用的窗口压到 Dock 区域时自动让位，推压边缘可随时唤出。"
         case .alwaysShow:
@@ -283,7 +283,6 @@ final class OrbDockSettings: ObservableObject {
         static let showWindowPreviews = "orbdock.dock.showWindowPreviews"
         static let showBadges = "orbdock.dock.showBadges"
         static let showAttention = "orbdock.dock.showAttention"
-        static let softenGlassRim = "orbdock.appearance.softenGlassRim"
         static let reflectionStyle = "orbdock.appearance.reflectionStyle"
         static let hiddenTrayIDs = "orbdock.dock.hiddenTrayIDs"
         static let restoreSystemDockOnQuit = "orbdock.restoreSystemDockOnQuit"
@@ -331,11 +330,6 @@ final class OrbDockSettings: ObservableObject {
     /// The magnification actually applied (none when hover magnification is off).
     var effectiveMagnification: CGFloat {
         magnifyOnHover ? CGFloat(magnification) : 0
-    }
-
-    /// Tones down the bright specular rim Liquid Glass draws around large shapes.
-    @Published var softenGlassRim: Bool {
-        didSet { defaults.set(softenGlassRim, forKey: Key.softenGlassRim) }
     }
 
     @Published var reflectionStyle: ReflectionStyle {
@@ -475,7 +469,6 @@ final class OrbDockSettings: ObservableObject {
         let storedMagnification = defaults.object(forKey: Key.magnification) as? Double ?? 0.22
         self.magnification = min(max(storedMagnification, Self.magnificationRange.lowerBound), Self.magnificationRange.upperBound)
         self.appearanceTheme = stored(Key.appearanceTheme, default: AppearanceTheme.systemGlass)
-        self.softenGlassRim = storedBool(Key.softenGlassRim, default: true)
         self.reflectionStyle = stored(Key.reflectionStyle, default: ReflectionStyle.lake)
         self.hapticIntensity = stored(Key.hapticIntensity, default: HapticIntensity.subtle)
         self.hotkeyOption = stored(Key.hotkeyOption, default: HotkeyOption.controlGrave)

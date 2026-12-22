@@ -98,15 +98,15 @@ struct PreferencesView: View {
                     ForEach(PreferencesTab.allCases) { tab in
                         let isSelected = (navigation.selectedTab == tab)
                         Button {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                            withAnimation(DockMotion.settle) {
                                 navigation.selectedTab = tab
                             }
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: tab.icon)
-                                    .font(.system(size: 11, weight: .semibold))
+                                    .font(.dock(.caption, .semibold))
                                 Text(tab.rawValue)
-                                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                                    .font(.dock(.body, isSelected ? .semibold : .medium))
                             }
                             .foregroundColor(isSelected ? .primary : .secondary)
                             .padding(.horizontal, 10)
@@ -121,6 +121,7 @@ struct PreferencesView: View {
                             .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
                 .padding(3.5)
@@ -139,7 +140,9 @@ struct PreferencesView: View {
                 DockPreview(settings: settings, appManager: appManager)
                     .listRowInsets(EdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 6))
             } footer: {
-                Text("在预览上移动鼠标可以试放大效果，点一下图标可以看湖面涟漪。")
+                Text(settings.reflectionStyle == .lake && settings.dockEdge == .bottom
+                     ? "在预览上移动鼠标可以试放大效果，点一下图标可以看湖面涟漪。"
+                     : "在预览上移动鼠标可以试放大效果。")
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
@@ -156,7 +159,7 @@ struct PreferencesView: View {
                         Slider(value: $settings.iconSize, in: OrbDockSettings.iconSizeRange, step: 2)
                             .frame(width: 180)
                         Text("\(Int(settings.iconSize)) pt")
-                            .font(.system(size: 12, design: .monospaced))
+                            .font(.dock(.body).monospacedDigit())
                             .foregroundColor(.secondary)
                             .frame(width: 44, alignment: .trailing)
                     }
@@ -169,7 +172,7 @@ struct PreferencesView: View {
                         Slider(value: $settings.magnification, in: OrbDockSettings.magnificationRange)
                             .frame(width: 180)
                         Text(String(format: "%.2f×", 1 + settings.magnification))
-                            .font(.system(size: 12, design: .monospaced))
+                            .font(.dock(.body).monospacedDigit())
                             .foregroundColor(.secondary)
                             .frame(width: 44, alignment: .trailing)
                     }
@@ -182,8 +185,6 @@ struct PreferencesView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-
-                Toggle("柔化玻璃边缘高光", isOn: $settings.softenGlassRim)
 
                 Picker("图标倒影", selection: $settings.reflectionStyle) {
                     ForEach(ReflectionStyle.allCases) { style in
@@ -266,7 +267,7 @@ struct PreferencesView: View {
 
                 if let hotkeyError = hotKeyManager.registrationError {
                     Label(hotkeyError, systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11.5))
+                        .font(.dock(.caption))
                         .foregroundColor(.orange)
                 }
 
@@ -278,7 +279,7 @@ struct PreferencesView: View {
                 if loginRequiresApproval {
                     HStack {
                         Label("需要在系统设置「登录项」中批准 OrbDock", systemImage: "exclamationmark.circle.fill")
-                            .font(.system(size: 11.5))
+                            .font(.dock(.caption))
                             .foregroundColor(.orange)
                         Spacer()
                         Button("前往系统设置") {
@@ -318,7 +319,7 @@ struct PreferencesView: View {
                 if settings.folderStacks.isEmpty {
                     HStack {
                         Text("还没有文件夹堆栈")
-                            .font(.system(size: 12.5))
+                            .font(.dock(.body))
                             .foregroundColor(.secondary)
                         Spacer()
                         if let downloads = OrbDockSettings.defaultDownloadsPath {
@@ -335,15 +336,15 @@ struct PreferencesView: View {
                                 .frame(width: 24, height: 24)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(FileManager.default.displayName(atPath: path))
-                                    .font(.system(size: 13, weight: .medium))
+                                    .font(.dock(.body, .medium))
                                 Text((path as NSString).abbreviatingWithTildeInPath)
-                                    .font(.system(size: 11))
+                                    .font(.dock(.caption))
                                     .foregroundColor(.secondary)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                             }
                             Spacer()
-                            Picker("", selection: Binding(
+                            Picker("显示为", selection: Binding(
                                 get: { settings.displayMode(forFolder: path) },
                                 set: { settings.folderDisplayModes[path] = $0.rawValue }
                             )) {
@@ -354,7 +355,7 @@ struct PreferencesView: View {
                             .labelsHidden()
                             .frame(width: 78)
                             .help("Dock 中显示为最新文件的堆叠，或文件夹图标")
-                            Picker("", selection: Binding(
+                            Picker("排序方式", selection: Binding(
                                 get: { settings.sortMode(forFolder: path) },
                                 set: { settings.folderSortModes[path] = $0.rawValue }
                             )) {
@@ -369,6 +370,7 @@ struct PreferencesView: View {
                             } label: {
                                 Image(systemName: "minus.circle")
                             }
+                            .accessibilityLabel("移除“\(FileManager.default.displayName(atPath: path))”")
                             .buttonStyle(.borderless)
                             .foregroundColor(.secondary)
                             .help("从 Dock 中移除")
@@ -387,7 +389,7 @@ struct PreferencesView: View {
                         chooseFolderStacks()
                     } label: {
                         Label("添加文件夹", systemImage: "plus")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.dock(.caption, .medium))
                     }
                     .buttonStyle(.link)
                 }
@@ -423,9 +425,9 @@ struct PreferencesView: View {
 
                         VStack(alignment: .leading, spacing: 1) {
                             Text(item.name)
-                                .font(.system(size: 13, weight: .medium))
+                                .font(.dock(.body, .medium))
                             Text(itemStatusSubtitle(item))
-                                .font(.system(size: 11))
+                                .font(.dock(.caption))
                                 .foregroundColor(.secondary)
                         }
 
@@ -436,6 +438,7 @@ struct PreferencesView: View {
                         } label: {
                             Image(systemName: "minus.circle")
                         }
+                        .accessibilityLabel("移除“\(item.name)”")
                         .buttonStyle(.borderless)
                         .foregroundColor(.secondary)
                         .help("从 Dock 中移除")
@@ -453,7 +456,7 @@ struct PreferencesView: View {
                         appManager.promptAndPinApp()
                     } label: {
                         Label("添加应用", systemImage: "plus")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.dock(.caption, .medium))
                     }
                     .buttonStyle(.link)
                 }
@@ -465,7 +468,7 @@ struct PreferencesView: View {
                         showResetPinsConfirmation = true
                     }
                     .buttonStyle(.link)
-                    .font(.system(size: 11.5))
+                    .font(.dock(.caption))
                 }
                 .padding(.top, 4)
             }
@@ -475,7 +478,7 @@ struct PreferencesView: View {
                     ForEach(settings.hiddenTrayIDs, id: \.self) { id in
                         HStack {
                             Text(displayName(forAppID: id))
-                                .font(.system(size: 13))
+                                .font(.dock(.body))
                             Spacer()
                             Button("恢复显示") {
                                 settings.hiddenTrayIDs.removeAll { $0 == id }
@@ -500,14 +503,14 @@ struct PreferencesView: View {
             Section {
                 HStack(spacing: 14) {
                     Image(systemName: systemDock.isSystemDockHidden ? "eye.slash.circle.fill" : "dock.rectangle")
-                        .font(.system(size: 28))
+                        .font(.dock(.title))
                         .foregroundStyle(systemDock.isSystemDockHidden ? Color.accentColor : .secondary)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(systemDock.isSystemDockHidden ? "原生 macOS Dock 已隐藏" : "隐藏原生 macOS Dock")
-                            .font(.system(size: 13.5, weight: .semibold))
+                            .font(.dock(.body, .semibold))
                         Text("让 OrbDock 完全接替 Dock：推压屏幕边缘时不会再弹出原生 Dock，原生 Dock 的图标也会缩到最小，应用请求注意时不再从屏幕边缘探出大图标。随时可一键还原。")
-                            .font(.system(size: 11.5))
+                            .font(.dock(.caption))
                             .foregroundColor(.secondary)
                     }
 
@@ -516,7 +519,7 @@ struct PreferencesView: View {
                     if systemDock.isBusy {
                         ProgressView().controlSize(.small)
                     } else {
-                        Toggle("", isOn: Binding(
+                        Toggle("隐藏原生 macOS Dock", isOn: Binding(
                             get: { systemDock.isSystemDockHidden },
                             set: { systemDock.setSystemDockHidden($0) }
                         ))
@@ -530,7 +533,7 @@ struct PreferencesView: View {
 
                 if let dockError = systemDock.lastErrorMessage {
                     Label(dockError, systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11.5))
+                        .font(.dock(.caption))
                         .foregroundColor(.orange)
                 }
             } header: {
@@ -542,15 +545,15 @@ struct PreferencesView: View {
             Section {
                 HStack(spacing: 12) {
                     Image(systemName: accessibility.isTrusted ? "checkmark.shield.fill" : "hand.raised.fill")
-                        .font(.system(size: 22))
+                        .font(.dock(.title))
                         .foregroundStyle(accessibility.isTrusted ? Color.green : Color.orange)
                         .frame(width: 30)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text("辅助功能")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.dock(.body, .semibold))
                         Text("用于在右键菜单中列出并切换窗口、恢复最小化的窗口、点击托盘图标弹出菜单栏菜单，以及打字时收起 Dock。")
-                            .font(.system(size: 11.5))
+                            .font(.dock(.caption))
                             .foregroundColor(.secondary)
                     }
 
@@ -558,7 +561,7 @@ struct PreferencesView: View {
 
                     if accessibility.isTrusted {
                         Text("已授权")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.dock(.body, .medium))
                             .foregroundColor(.secondary)
                     } else {
                         Button("授权…") {
@@ -572,17 +575,17 @@ struct PreferencesView: View {
 
                 HStack(spacing: 12) {
                     Image(systemName: previews.isCaptureAuthorized ? "checkmark.shield.fill" : "rectangle.dashed.badge.record")
-                        .font(.system(size: 22))
+                        .font(.dock(.title))
                         .foregroundStyle(previews.isCaptureAuthorized ? Color.green : Color.orange)
                         .frame(width: 30)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text("屏幕录制")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.dock(.body, .semibold))
                         Text(previews.isCaptureAuthorized || !hasRequestedCapture
                              ? "只用来生成窗口预览缩略图，画面不会离开这台 Mac。"
                              : "在系统设置中打开 OrbDock 的开关后，点右侧“重新启动”让授权生效。")
-                            .font(.system(size: 11.5))
+                            .font(.dock(.caption))
                             .foregroundColor(.secondary)
                     }
 
@@ -590,7 +593,7 @@ struct PreferencesView: View {
 
                     if previews.isCaptureAuthorized {
                         Text("已授权")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.dock(.body, .medium))
                             .foregroundColor(.secondary)
                     } else if hasRequestedCapture {
                         Button("重新启动") {
@@ -611,14 +614,14 @@ struct PreferencesView: View {
 
                 HStack {
                     Text("权限状态没有刷新，或者功能还没生效？")
-                        .font(.system(size: 11.5))
+                        .font(.dock(.caption))
                         .foregroundColor(.secondary)
                     Spacer()
                     Button("重新启动 OrbDock") {
                         AppRelauncher.relaunch()
                     }
                     .buttonStyle(.link)
-                    .font(.system(size: 11.5))
+                    .font(.dock(.caption))
                 }
             } header: {
                 Text("权限")
@@ -645,9 +648,9 @@ struct PreferencesView: View {
 
             VStack(spacing: 4) {
                 Text("OrbDock")
-                    .font(.system(size: 22, weight: .bold))
+                    .font(.dock(.title, .bold))
                 Text("版本 \(updater.currentVersion) · 液态玻璃 Dock，原生 Dock 的升级替代")
-                    .font(.system(size: 12))
+                    .font(.dock(.body))
                     .foregroundColor(.secondary)
             }
 
@@ -656,10 +659,10 @@ struct PreferencesView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(updateStatusTitle)
-                                .font(.system(size: 13, weight: .medium))
+                                .font(.dock(.body, .medium))
                             if let sub = updateStatusSubtitle {
                                 Text(sub)
-                                    .font(.system(size: 11))
+                                    .font(.dock(.caption))
                                     .foregroundColor(.secondary)
                             }
                         }
@@ -678,7 +681,7 @@ struct PreferencesView: View {
 
                     LabeledContent("开源仓库") {
                         Link("github.com/\(UpdateManager.repoOwner)/\(UpdateManager.repoName)", destination: UpdateManager.releasesPageURL)
-                            .font(.system(size: 12))
+                            .font(.dock(.body))
                     }
                 }
 
@@ -686,6 +689,7 @@ struct PreferencesView: View {
                     LabeledContent("唤出 Dock") { shortcutCap("推压屏幕边缘") }
                     LabeledContent("窗口预览") { shortcutCap("在运行中的应用上停留") }
                     LabeledContent("显示 / 收起 Dock") { shortcutCap(settings.hotkeyOption.displayName) }
+                    LabeledContent("用键盘选择") { shortcutCap("唤出后按 ← → 或输入名称，回车打开") }
                     LabeledContent("调整顺序 / 移除") { shortcutCap("拖动图标 / 拖出 Dock") }
                     LabeledContent("用某个应用打开文件") { shortcutCap("把文件拖到图标上") }
                     LabeledContent("在访达中显示") { shortcutCap("⌘ + 点击") }
@@ -775,7 +779,7 @@ struct PreferencesView: View {
     private func permissionHint(_ text: String, action: @escaping () -> Void) -> some View {
         HStack {
             Label(text, systemImage: "exclamationmark.circle.fill")
-                .font(.system(size: 11.5))
+                .font(.dock(.caption))
                 .foregroundColor(.orange)
             Spacer()
             Button("授权…", action: action)
@@ -786,7 +790,7 @@ struct PreferencesView: View {
 
     private func shortcutCap(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 11.5, weight: .medium))
+            .font(.dock(.caption, .medium))
             .foregroundColor(.primary)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)

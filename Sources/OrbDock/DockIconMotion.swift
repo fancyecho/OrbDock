@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// Repeating motions a Dock icon makes on its own: the hop of an app asking for attention, and
-/// the gentle float of an app launching on the lake.
+/// the gentle float of an app that is launching.
 enum IconMotion: Equatable {
     /// Two hops (a big one, then a small one), then a rest — the native Dock's attention rhythm.
     case attention
