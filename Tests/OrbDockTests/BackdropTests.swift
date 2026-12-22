@@ -44,13 +44,36 @@ final class ClearGlassBackdropTests: XCTestCase {
     }
 
     @available(macOS 26.0, *)
-    func testFrostOnlyBlursAndTheDesktopStaysCrisp() throws {
+    func testTheDesktopStaysCrispAndFrostSwitchesTheBlurOn() throws {
         for isDark in [false, true] {
             let clear = ClearDockGlassView.tuning(isDark: isDark, frost: 0)
             let frosted = ClearDockGlassView.tuning(isDark: isDark, frost: 1)
-            XCTAssertLessThan(try XCTUnwrap(clear["inputBlurRadius"]), 1)
-            XCTAssertGreaterThan(try XCTUnwrap(frosted["inputBlurRadius"]), 5)
             XCTAssertEqual(Set(clear.keys), Set(frosted.keys))
+            XCTAssertLessThan(try XCTUnwrap(clear["inputBlurRadius"]), 1)
+            XCTAssertGreaterThan(try XCTUnwrap(frosted["inputBlurRadius"]), 3)
+            // A radius alone does nothing: clear glass keeps its blur at zero opacity.
+            for depth in 0..<4 {
+                XCTAssertEqual(clear["inputBlurOpacity\(depth)"], 0)
+                XCTAssertEqual(frosted["inputBlurOpacity\(depth)"], 1)
+            }
+            XCTAssertLessThan(try XCTUnwrap(frosted["inputFaceColorMatrixWhite"]), 1, "white icons stand off a white page")
         }
+    }
+
+    func testThePanelsAlwaysWearActiveGlassButNeverTakeTheKeyboard() {
+        let panel = DockPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        XCTAssertTrue(panel.hasKeyAppearance())
+        XCTAssertFalse(panel.canBecomeKey)
+        XCTAssertFalse(panel.isKeyWindow)
+    }
+
+    func testMarksTakeTheirToneFromTheBackdropWithoutFlickering() {
+        // Hovering around the middle keeps whatever tone there was.
+        for luma in [0.44, 0.5, 0.54] {
+            XCTAssertTrue(BackdropTone.isDark(luma: luma, was: true), "\(luma)")
+            XCTAssertFalse(BackdropTone.isDark(luma: luma, was: false), "\(luma)")
+        }
+        XCTAssertFalse(BackdropTone.isDark(luma: 0.7, was: true))
+        XCTAssertTrue(BackdropTone.isDark(luma: 0.3, was: false))
     }
 }

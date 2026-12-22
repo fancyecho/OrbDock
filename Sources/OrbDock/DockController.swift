@@ -6,12 +6,24 @@ import SwiftUI
 extension NSWindow.Level {
     /// The native Dock's window level (above normal and floating windows, below menus).
     static let orbDock = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)))
-    static let orbDockPopover = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) + 1)
+    /// Just beneath the Dock: a stack's window reaches over the bar with nothing but its shadow,
+    /// which must fall behind the glass and never take a click meant for an icon.
+    static let orbDockPopover = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) - 1)
 }
 
+/// The window class of everything OrbDock floats over the screen: the Dock, its stacks.
 final class DockPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+
+    /// Liquid Glass dims itself in windows that aren't active: it loses its bright rim and outer
+    /// refraction, and gains a blur and a milky veil. These panels never become key, so without
+    /// this they would always wear that lesser glass. Like the native Dock, they are never
+    /// "inactive": their glass is always at its best.
+    ///
+    /// AppKit asks this (undeclared) method for a window's look only; it changes nothing about
+    /// where the keyboard goes. Should it ever stop asking, the glass merely dims again.
+    @objc func hasKeyAppearance() -> Bool { true }
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
 

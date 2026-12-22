@@ -116,8 +116,8 @@ struct OrbGlassModifier<S: InsettableShape>: ViewModifier {
         case .systemGlass:
             base = .regular
         case .clearGlass:
-            // In OrbDock's transparent panels `.clear` renders as a flat grey frost (see
-            // CrystalGlass); the regular glass reads better on the surfaces that carry text.
+            // Only the bar is crystal (`crystalWhenClear`). What is left here carries text, which
+            // needs the regular glass behind it.
             base = .regular
         case .darkGlass:
             base = .regular.tint(Color.black.opacity(0.36))
@@ -161,39 +161,43 @@ extension View {
 
 // MARK: - Clear Dock Glass
 
-/// "晶莹通透" for the Dock bar: the system's own clear Liquid Glass, tuned to see through.
+/// "晶莹通透" for the Dock bar: the system's own clear Liquid Glass, tuned for a shape this slim.
 ///
-/// In a transparent window like OrbDock's panel, clear glass comes out as a flat grey frost: its
-/// shader blurs what it captures (`inputBlurRadius` 7) and lifts the blacks
-/// (`inputFaceColorMatrixBlack` 0.2) from a half-resolution capture. The native Dock instead
-/// shows the desktop crisply and only bends it at the rim. This keeps the real glass — its
-/// refraction, highlights and edge — and retunes that shader to match: a sharp full-resolution
-/// capture, almost no blur, refraction confined to a narrow band at the edge, and a slight lift.
+/// The glass, its bright rim and its lensing are AppKit's (see `DockPanel.hasKeyAppearance` for why
+/// they show at all). Its defaults are meant for larger surfaces, though: the lens reaches 20 pt in
+/// from the edge, most of the way to the icons on a bar like this, from a half-resolution capture.
+/// Here the lens is narrower, the capture sharp, and the veil over dark wallpapers lighter.
 ///
 /// The parameters belong to a private Core Animation filter (`glassBackground`), so they are set
 /// by key path. AppKit recomputes them for every new size (after `layout`, at commit), so the
 /// view observes the filter and re-applies its tuning in the same transaction — no frame is ever
-/// drawn with the frosted defaults, even mid-animation. If the layer is ever missing, the glass
-/// simply keeps the system's own look.
+/// drawn with the defaults, even mid-animation. If the layer is ever missing, the glass simply
+/// keeps the system's own look.
 @available(macOS 26.0, *)
 final class ClearDockGlassView: NSGlassEffectView {
     static var isSupported: Bool { NSClassFromString("CABackdropLayer") != nil }
 
-    /// Shader overrides, measured against the native Dock on a real wallpaper.
+    /// Shader overrides, judged on real wallpapers and documents.
     ///
-    /// `frost` runs from 0, crystal over the desktop, to 1, over windows: there the glass blurs
-    /// until text beneath is only tone, so icons, badges and running lights keep a calm ground.
+    /// `frost` runs from 0, crystal over the desktop, to 1, over windows. Frosted, it is still
+    /// glass — rim, lens and the colours beneath all stay — but blurred just enough that text
+    /// can't be read through the icons, and toned so that white icons stand off a white page.
     static func tuning(isDark: Bool, frost: Double) -> [String: Double] {
         func blend(_ clear: Double, _ frosted: Double) -> Double { clear + (frosted - clear) * frost }
-        return [
-            "inputBlurRadius": blend(0.2, 7),
-            // Bending sharp text at the rim is what turned it into black specks.
-            "inputInnerRefractionAmount": blend(-14, -8),
-            "inputInnerRefractionHeight": 9,
+        var values = [
+            "inputBlurRadius": blend(0.2, 3.5),
+            "inputInnerRefractionAmount": -24,
+            "inputInnerRefractionHeight": 13,
             // A touch of lift reads as glass on light wallpapers; in the dark it reads as haze.
-            "inputFaceColorMatrixBlack": isDark ? 0.0 : blend(0.06, 0.12),
-            "inputFaceColorMatrixSaturation": 1.12,
+            "inputFaceColorMatrixBlack": isDark ? 0.0 : 0.05,
+            "inputFaceColorMatrixWhite": blend(1.08, isDark ? 0.82 : 0.96),
+            "inputFaceColorMatrixSaturation": blend(1.12, 1.25),
+            // Clear glass keeps its blur switched off, by opacity, at four depths from the edge.
+            "inputBlurDistance0": blend(-40, 0),
+            "inputBlurDistance1": blend(-1, 0),
         ]
+        for depth in 0..<4 { values["inputBlurOpacity\(depth)"] = frost }
+        return values
     }
 
     /// See `tuning(isDark:frost:)`.
@@ -302,13 +306,9 @@ private struct FrostingGlass: View, Animatable {
     }
 }
 
-/// "晶莹通透" for the Dock bar before macOS 26.
-///
-/// Liquid Glass can't see past its own window, so in OrbDock's transparent panels every glass
-/// variant falls back to the same frosted material — the clear one even greyer — and the setting
-/// looked no different from standard glass. This keeps the bar see-through instead: a thin wash
-/// of the lightest system material, a sheen across the top and a specular rim, so the desktop
-/// stays crisp behind the icons.
+/// "晶莹通透" for the Dock bar before macOS 26, which has no Liquid Glass: a thin wash of the
+/// lightest system material, a sheen across the top and a specular rim, so the desktop stays crisp
+/// behind the icons.
 struct CrystalGlass<S: InsettableShape>: View {
     let shape: S
     /// Over windows the wash thickens until their text no longer shows through.

@@ -44,7 +44,9 @@ enum DockPopoverPlacement {
 
 /// A glass panel that grows out of a Dock tile (Downloads stack and future stacks).
 final class DockPopoverController {
-    static let shadowMargin: CGFloat = 26
+    /// Clear space around the glass for its shadow, which the system deepens over text; any less
+    /// and the shadow ends in a straight line.
+    static let shadowMargin: CGFloat = 56
 
     var onClose: (() -> Void)?
 

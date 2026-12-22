@@ -423,9 +423,12 @@ struct DockDivider: View {
     let length: CGFloat
 
     var body: some View {
-        Capsule()
-            .fill(Color.primary.opacity(0.18))
-            .frame(width: vertical ? length : 1, height: vertical ? 1 : length)
+        BackdropToned { isDark in
+            Capsule()
+                .fill(isDark ? Color.white.opacity(0.3) : Color.black.opacity(0.2))
+                .frame(width: vertical ? length : 1, height: vertical ? 1 : length)
+                .frame(width: vertical ? length : 8, height: vertical ? 8 : length)
+        }
     }
 }
 
@@ -560,9 +563,6 @@ struct RunningLight: View {
     let iconSize: CGFloat
 
     @SwiftUI.State private var breathe = false
-    @Environment(\.colorScheme) private var colorScheme
-
-    private var isDark: Bool { colorScheme == .dark }
 
     var body: some View {
         let vertical = edge.isVertical
@@ -570,39 +570,36 @@ struct RunningLight: View {
         let coreLength: CGFloat = isStrong ? 12 : 4
         let poolLength = iconSize * (isStrong ? 0.8 : 0.55)
 
-        ZStack {
-            // Falls off to nothing in every direction, so the pool has no edge of its own.
-            Rectangle()
-                .fill(EllipticalGradient(
-                    stops: [
-                        .init(color: glowColor.opacity(poolOpacity), location: 0),
-                        .init(color: glowColor.opacity(poolOpacity * 0.5), location: 0.4),
-                        .init(color: glowColor.opacity(poolOpacity * 0.12), location: 0.75),
-                        .init(color: glowColor.opacity(0), location: 1),
-                    ],
-                    center: .center
-                ))
-                .frame(width: vertical ? 14 : poolLength, height: vertical ? poolLength : 14)
+        BackdropToned(isReading: state != .off) { isDark in
+            ZStack {
+                // Only colour glows. A glow of grey around a grey dot is a blemish, not light.
+                if let glow {
+                    // Falls off to nothing in every direction, so the pool has no edge of its own.
+                    Rectangle()
+                        .fill(EllipticalGradient(
+                            stops: [
+                                .init(color: glow.opacity(poolOpacity(isDark)), location: 0),
+                                .init(color: glow.opacity(poolOpacity(isDark) * 0.5), location: 0.4),
+                                .init(color: glow.opacity(poolOpacity(isDark) * 0.12), location: 0.75),
+                                .init(color: glow.opacity(0), location: 1),
+                            ],
+                            center: .center
+                        ))
+                        .frame(width: vertical ? 14 : poolLength, height: vertical ? poolLength : 14)
+                        .transition(.opacity)
+                }
 
-            Capsule()
-                .fill(coreColor)
-                .frame(width: vertical ? 4 : coreLength, height: vertical ? coreLength : 4)
-                .overlay {
-                    if state == .hidden {
-                        Capsule().strokeBorder(neutral.opacity(isDark ? 0.7 : 0.5), lineWidth: 1)
+                Capsule()
+                    .fill(core(isDark))
+                    .frame(width: vertical ? 4 : coreLength, height: vertical ? coreLength : 4)
+                    .overlay {
+                        if state == .hidden {
+                            Capsule().strokeBorder(neutral(isDark), lineWidth: 1)
+                        }
                     }
-                }
-                .background {
-                    // A breath of the opposite tone, unseen until the glass takes on the dot's own:
-                    // a dark dot over a dark window, a white one over a page. Soft, because an
-                    // outline would read as the hollow ring of a hidden app.
-                    if state == .running {
-                        Capsule()
-                            .fill(isDark ? Color.black.opacity(0.3) : Color.white.opacity(0.6))
-                            .padding(-2)
-                            .blur(radius: 1.5)
-                    }
-                }
+            }
+            // The tone is read around the light, whatever its state.
+            .frame(width: vertical ? 10 : 20, height: vertical ? 20 : 10)
         }
         .opacity(state == .off ? 0 : (breathe ? 0.45 : 1))
         .scaleEffect(breathe ? 1.25 : 1)
@@ -611,37 +608,29 @@ struct RunningLight: View {
         .onChange(of: state) { _, _ in updateBreathing() }
     }
 
-    /// Light on a dark Dock, a soft graphite on a light one — pure black read as harsh.
-    private var neutral: Color {
-        isDark ? .white : .black
-    }
-
-    private var glowColor: Color {
+    private var glow: Color? {
         switch state {
         case .active, .launching: return .accentColor
         case .attention: return OrbAccents.transientAmber
-        case .off, .running, .hidden: return neutral
+        case .off, .running, .hidden: return nil
         }
     }
 
-    private var coreColor: Color {
+    /// Light over a dark ground, graphite over a light one — pure black reads as harsh.
+    private func neutral(_ isDark: Bool) -> Color {
+        isDark ? .white.opacity(0.88) : .black.opacity(0.62)
+    }
+
+    private func core(_ isDark: Bool) -> Color {
         switch state {
         case .off, .hidden: return .clear
-        case .active, .launching: return .accentColor
-        case .attention: return OrbAccents.transientAmber
-        case .running: return neutral.opacity(isDark ? 0.85 : 0.58)
+        case .running: return neutral(isDark)
+        case .active, .launching, .attention: return glow ?? .accentColor
         }
     }
 
-    /// A glow reads as light in the dark; in the light it reads as a smudge, so there only colour glows.
-    private var poolOpacity: Double {
-        switch state {
-        case .off: return 0
-        case .active, .attention: return isDark ? 0.62 : 0.50
-        case .launching: return isDark ? 0.48 : 0.36
-        case .running: return isDark ? 0.16 : 0.05
-        case .hidden: return isDark ? 0.08 : 0.03
-        }
+    private func poolOpacity(_ isDark: Bool) -> Double {
+        state == .launching ? (isDark ? 0.48 : 0.36) : (isDark ? 0.62 : 0.50)
     }
 
     /// Breathes only while launching (bounded by the launch timeout), never while idle.
