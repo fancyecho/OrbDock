@@ -25,6 +25,8 @@ final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
 struct DockDragState: Equatable {
     enum Source: Equatable {
         case dockItem(id: String, wasPinned: Bool)
+        /// A folder stack being moved along the Dock, or dragged out of it.
+        case dockFolder(path: String)
         case externalApplication(URL)
         /// A folder dragged in from Finder, about to become a stack.
         case externalFolder(URL)
@@ -34,10 +36,16 @@ struct DockDragState: Equatable {
     /// Pointer position in panel (SwiftUI) coordinates, for the floating icon.
     var panelPoint: CGPoint
     var targetPinnedIndex: Int?
+    var targetFolderIndex: Int?
     var isRemoving: Bool
 
     var draggedItemID: String? {
         if case .dockItem(let id, _) = source { return id }
+        return nil
+    }
+
+    var draggedFolderPath: String? {
+        if case .dockFolder(let path) = source { return path }
         return nil
     }
 }
@@ -81,6 +89,10 @@ final class DockController: ObservableObject {
     /// The stack tile (Downloads or Tray) whose panel is currently open.
     @Published private(set) var openStack: DockSlotKind?
     @Published private(set) var windowStrip: WindowStripState?
+    /// An app fills the Dock's screen, so nothing of a hidden Dock may show over it.
+    @Published private(set) var isUnderFullScreenApp = false
+    /// Windows lie under the bar rather than bare desktop: see-through glass frosts over.
+    @Published private(set) var isOverWindow = false
 
     let settings: OrbDockSettings
     let appManager: AppManager
@@ -102,6 +114,10 @@ final class DockController: ObservableObject {
     private var hideTimer: Timer?
     private var scheduledHideDeadline: TimeInterval?
     private var obstructionTimer: Timer?
+    private var backdropTimer: Timer?
+    private var fullScreenChecks: [DispatchWorkItem] = []
+    private var presentationObservation: NSKeyValueObservation?
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var greetingWorkItem: DispatchWorkItem?
     private var currentScreenID: CGDirectDisplayID?
     private var holdReasons = Set<HoldReason>()
@@ -112,6 +128,10 @@ final class DockController: ObservableObject {
     private var stripDwellWork: DispatchWorkItem?
     private var stripCloseWork: DispatchWorkItem?
     private var stripToken = 0
+    /// Whether the open tray panel carries its usage hint, which adds to its height.
+    private var openTrayShowsHint = false
+    /// What the file drag over a folder stack would do if dropped now.
+    private var folderDropAction: FolderDrop.Action?
     private let log = Logger(subsystem: "com.orbdock.app", category: "dock")
 
     private enum HoldReason: Hashable {
@@ -162,6 +182,8 @@ final class DockController: ObservableObject {
         bind()
         startTracking()
         updateObstructionMonitoring()
+        updateBackdropMonitoring()
+        watchForFullScreenApps()
         greet()
     }
 
@@ -169,6 +191,8 @@ final class DockController: ObservableObject {
         tracker.stop()
         hideTimer?.invalidate()
         obstructionTimer?.invalidate()
+        backdropTimer?.invalidate()
+        workspaceObservers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
         }
@@ -305,7 +329,7 @@ final class DockController: ObservableObject {
                 if let index = preview.targetPinnedIndex {
                     pinned.insert(DockPanelMetrics.externalPlaceholderID, at: min(max(index, 0), pinned.count))
                 }
-            case .externalFolder:
+            case .externalFolder, .dockFolder:
                 break // Placed by folderIDs(preview:).
             }
         }
@@ -322,14 +346,27 @@ final class DockController: ObservableObject {
         )
     }
 
-    /// Folder stacks that still exist on disk, plus a gap where a dragged-in folder would land.
-    private func folderIDs(preview: DockDragState?) -> [String] {
-        var folders = settings.folderStacks.filter { path in
+    /// Folder stacks that still exist on disk.
+    private var visibleFolders: [String] {
+        settings.folderStacks.filter { path in
             var isDirectory: ObjCBool = false
             return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
         }
-        if case .externalFolder? = preview?.source {
+    }
+
+    /// The visible stacks, arranged as the drag in progress would leave them.
+    private func folderIDs(preview: DockDragState?) -> [String] {
+        var folders = visibleFolders
+        switch preview?.source {
+        case .externalFolder?:
             folders.append(DockPanelMetrics.externalFolderPlaceholderID)
+        case .dockFolder(let path)?:
+            folders.removeAll { $0 == path }
+            if let index = preview?.targetFolderIndex {
+                folders.insert(path, at: min(max(index, 0), folders.count))
+            }
+        default:
+            break
         }
         return folders
     }
@@ -574,7 +611,31 @@ final class DockController: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             self?.applyGeometry()
+            self?.checkForFullScreenApp()
         }
+
+        settings.$appearanceTheme
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.updateBackdropMonitoring() }
+            .store(in: &cancellables)
+
+        // An open panel follows its content: rows come and go as files are deleted or apps quit.
+        // These fire just before the change is published, so the window and content move together.
+        files.$contents
+            .dropFirst()
+            .sink { [weak self] contents in
+                guard let self, let path = self.openStack?.folderPath else { return }
+                self.popover.resize(to: FolderStackView.preferredSize(entryCount: contents[path]?.count ?? 0))
+            }
+            .store(in: &cancellables)
+        appManager.$trayItems
+            .dropFirst()
+            .sink { [weak self] items in
+                guard let self, self.openStack == .trayStack else { return }
+                self.popover.resize(to: TrayStackView.preferredSize(itemCount: items.count, showsHint: self.openTrayShowsHint))
+            }
+            .store(in: &cancellables)
 
         popover.onClose = { [weak self] in
             guard let self else { return }
@@ -724,6 +785,7 @@ final class DockController: ObservableObject {
             badges.stop()
             setHover(nil, mainOffset: nil)
             setPanelInteractive(false)
+            checkForFullScreenApp()
         }
         if animated {
             let animation: Animation = shown
@@ -733,6 +795,7 @@ final class DockController: ObservableObject {
         } else {
             isShown = shown
         }
+        updateBackdropMonitoring()
         if shown {
             updatePointerInteraction(at: NSEvent.mouseLocation)
         }
@@ -811,6 +874,59 @@ final class DockController: ObservableObject {
         apply(engine.setObstructed(obstructed, at: Self.now))
     }
 
+    // MARK: - What Lies Under The Bar
+
+    /// See-through glass is only legible over the desktop. While such a bar is on screen, watch for
+    /// windows under it, so the glass can frost over before their text runs through the icons.
+    private func updateBackdropMonitoring() {
+        backdropTimer?.invalidate()
+        backdropTimer = nil
+        guard isShown, settings.appearanceTheme == .clearGlass else { return }
+        evaluateBackdrop()
+        let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
+            self?.evaluateBackdrop()
+        }
+        timer.tolerance = 0.1
+        RunLoop.main.add(timer, forMode: .common)
+        backdropTimer = timer
+    }
+
+    private func evaluateBackdrop() {
+        let over = WindowOverlapProbe.anyWindowLies(under: glassRectOnScreen())
+        if over != isOverWindow { isOverWindow = over }
+    }
+
+    // MARK: - Full-Screen Apps
+
+    /// Nothing polls for this: apps enter and leave full screen with a change of Space, of active
+    /// app, or of the system's presentation options.
+    private func watchForFullScreenApps() {
+        let center = NSWorkspace.shared.notificationCenter
+        workspaceObservers = [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didActivateApplicationNotification].map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.checkForFullScreenApp()
+            }
+        }
+        presentationObservation = NSApp.observe(\.currentSystemPresentationOptions) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.checkForFullScreenApp() }
+        }
+        checkForFullScreenApp()
+    }
+
+    /// Checks now, and again once the window has finished zooming in or out.
+    private func checkForFullScreenApp() {
+        fullScreenChecks.forEach { $0.cancel() }
+        fullScreenChecks = [0, 0.4, 1.2].map { delay in
+            let check = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let covered = FullScreenProbe.isFullScreen(on: self.currentScreen)
+                if covered != self.isUnderFullScreenApp { self.isUnderFullScreenApp = covered }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: check)
+            return check
+        }
+    }
+
     // MARK: - Mouse Input From The Bar
 
     func mouseDown(event: NSEvent, in view: NSView) {
@@ -835,21 +951,29 @@ final class DockController: ObservableObject {
         let point = NSEvent.mouseLocation
         if dragState == nil {
             guard hypot(point.x - origin.x, point.y - origin.y) > DockPanelMetrics.dragStartDistance,
-                  let id = pressed.appID, !appManager.isSelf(id),
-                  let item = appManager.item(withID: id) else { return }
+                  let source = dragSource(for: pressed) else { return }
             hold(.drag)
+            closePopover()
             closeStrip(animated: false)
             setHover(nil, mainOffset: nil)
-            dragState = DockDragState(
-                source: .dockItem(id: id, wasPinned: item.isPinned),
-                panelPoint: panelLocal(point),
-                targetPinnedIndex: item.isPinned ? layout.pinnedInsertionIndex(
-                    forMainOffset: layout.mainOffset(of: barLocal(point)), excluding: id
-                ) : nil,
-                isRemoving: false
-            )
+            dragState = DockDragState(source: source, panelPoint: panelLocal(point), isRemoving: false)
+            updateItemDrag(to: point, isPickup: true)
+            return
         }
         updateItemDrag(to: point)
+    }
+
+    /// Apps and folder stacks can be picked up; the tray and the Trash stay put.
+    private func dragSource(for kind: DockSlotKind) -> DockDragState.Source? {
+        switch kind {
+        case .app(let id):
+            guard !appManager.isSelf(id), let item = appManager.item(withID: id) else { return nil }
+            return .dockItem(id: id, wasPinned: item.isPinned)
+        case .folder(let path):
+            return .dockFolder(path: path)
+        case .trayStack, .trash:
+            return nil
+        }
     }
 
     func mouseUp(event: NSEvent) {
@@ -891,29 +1015,41 @@ final class DockController: ObservableObject {
 
     // MARK: - Drag Reordering
 
-    private func updateItemDrag(to point: CGPoint) {
-        guard var state = dragState, case .dockItem(let id, let wasPinned) = state.source else { return }
+    private func updateItemDrag(to point: CGPoint, isPickup: Bool = false) {
+        guard var state = dragState else { return }
         let base = baseLayout
         let local = barLocal(point, in: base)
         let interior = base.interiorDistance(of: local)
         let main = base.mainOffset(of: local)
 
         state.panelPoint = panelLocal(point)
-        state.isRemoving = wasPinned && interior > DockPanelMetrics.removeDistance
+        let previous = dragState
 
-        let previousTarget = state.targetPinnedIndex
-        if state.isRemoving {
-            state.targetPinnedIndex = nil
-        } else if wasPinned {
-            state.targetPinnedIndex = base.pinnedInsertionIndex(forMainOffset: main, excluding: id)
-        } else {
-            let overPinned = main <= base.pinnedSectionEnd + base.tileExtent / 2
-                && interior < DockPanelMetrics.removeDistance
-            state.targetPinnedIndex = overPinned
-                ? base.pinnedInsertionIndex(forMainOffset: main, excluding: nil)
-                : nil
+        switch state.source {
+        case .dockItem(let id, let wasPinned):
+            state.isRemoving = wasPinned && interior > DockPanelMetrics.removeDistance
+            if state.isRemoving {
+                state.targetPinnedIndex = nil
+            } else if wasPinned {
+                state.targetPinnedIndex = base.pinnedInsertionIndex(forMainOffset: main, excluding: id)
+            } else {
+                let overPinned = main <= base.pinnedSectionEnd + base.tileExtent / 2
+                    && interior < DockPanelMetrics.removeDistance
+                state.targetPinnedIndex = overPinned
+                    ? base.pinnedInsertionIndex(forMainOffset: main, excluding: nil)
+                    : nil
+            }
+        case .dockFolder(let path):
+            state.isRemoving = interior > DockPanelMetrics.removeDistance
+            state.targetFolderIndex = state.isRemoving
+                ? nil
+                : base.folderInsertionIndex(forMainOffset: main, excluding: path)
+        case .externalApplication, .externalFolder:
+            return // Follow the system's drag session instead (draggingUpdated).
         }
-        if previousTarget != state.targetPinnedIndex {
+        // Lifting a tile out of its own place is not a move yet, so it gives no tick.
+        if !isPickup, previous?.targetPinnedIndex != state.targetPinnedIndex
+            || previous?.targetFolderIndex != state.targetFolderIndex {
             HapticsManager.shared.snap()
         }
 
@@ -924,11 +1060,10 @@ final class DockController: ObservableObject {
     }
 
     private func finishItemDrag() {
-        guard let state = dragState, case .dockItem(let id, let wasPinned) = state.source else {
-            clearDrag()
-            return
-        }
-        if let item = appManager.item(withID: id) {
+        guard let state = dragState else { return }
+        switch state.source {
+        case .dockItem(let id, let wasPinned):
+            guard let item = appManager.item(withID: id) else { break }
             if wasPinned && state.isRemoving {
                 appManager.unpin(item)
                 HapticsManager.shared.snap()
@@ -940,6 +1075,16 @@ final class DockController: ObservableObject {
                 }
                 HapticsManager.shared.confirm()
             }
+        case .dockFolder(let path):
+            if state.isRemoving {
+                settings.removeFolderStack(path)
+                HapticsManager.shared.snap()
+            } else if let index = state.targetFolderIndex {
+                settings.moveFolderStack(path, toVisibleIndex: index, among: visibleFolders)
+                HapticsManager.shared.confirm()
+            }
+        case .externalApplication, .externalFolder:
+            break
         }
         clearDrag()
     }
@@ -962,7 +1107,8 @@ final class DockController: ObservableObject {
         let local = barLocal(screenPoint, in: base)
 
         let applications = urls.filter { $0.pathExtension == "app" }
-        let hitKind = base.slot(at: local)?.kind
+        let hit = base.slot(at: local)
+        let hitKind = hit?.kind
         if applications.count == urls.count, hitKind != .trash, let app = applications.first,
            !isAlreadyPinned(app) {
             let index = base.pinnedInsertionIndex(forMainOffset: base.mainOffset(of: local), excluding: nil)
@@ -982,8 +1128,15 @@ final class DockController: ObservableObject {
             return .copy
         }
 
-        // A single folder dropped anywhere but an app or the Trash becomes a stack, like the native Dock.
-        if urls.count == 1, let folder = urls.first, Self.isPlainFolder(folder),
+        // A single folder dropped anywhere but an app or the Trash becomes a stack, like the native
+        // Dock — unless it is held right over a stack that can take it in.
+        let entersStack: Bool
+        if let hit, let path = hit.kind.folderPath, base.isOverMiddle(of: hit, mainOffset: base.mainOffset(of: local)) {
+            entersStack = Self.folderDropAction(for: urls, into: path, allowed: allowedOperations) != nil
+        } else {
+            entersStack = false
+        }
+        if urls.count == 1, let folder = urls.first, Self.isPlainFolder(folder), !entersStack,
            hitKind?.appID == nil, hitKind != .trash, !settings.folderStacks.contains(folder.standardizedFileURL.path) {
             let state = DockDragState(
                 source: .externalFolder(folder),
@@ -1014,6 +1167,13 @@ final class DockController: ObservableObject {
             operation = appManager.isSelf(id) ? [] : .copy
         case .trash?:
             operation = allowedOperations.contains(.move) ? .move : .generic
+        case .folder(let path)?:
+            folderDropAction = Self.folderDropAction(for: urls, into: path, allowed: allowedOperations)
+            switch folderDropAction {
+            case .move?: operation = allowedOperations.contains(.move) ? .move : .generic
+            case .copy?: operation = .copy
+            case nil: operation = []
+            }
         default:
             operation = []
         }
@@ -1046,6 +1206,13 @@ final class DockController: ObservableObject {
             files.moveToTrash(urls)
             HapticsManager.shared.confirm()
             return true
+        case .folder(let path)?:
+            guard let action = folderDropAction else { return false }
+            files.drop(urls, into: path, action: action) { [weak self] failures in
+                self?.reportFailedDrop(failures, into: path)
+            }
+            HapticsManager.shared.confirm()
+            return true
         default:
             return false
         }
@@ -1063,6 +1230,28 @@ final class DockController: ObservableObject {
             recomputeLayout()
         }
         release(.externalDrop)
+    }
+
+    private static func folderDropAction(for urls: [URL], into path: String, allowed: NSDragOperation) -> FolderDrop.Action? {
+        let folder = URL(fileURLWithPath: path, isDirectory: true)
+        let accepted = FolderDrop.accepted(urls, into: folder)
+        guard !accepted.isEmpty else { return nil }
+        return FolderDrop.action(allowed: allowed, isSameVolume: FolderDrop.isSameVolume(accepted, as: folder))
+    }
+
+    private func reportFailedDrop(_ failures: [(url: URL, error: Error)], into path: String) {
+        guard let first = failures.first else { return }
+        let folder = FileManager.default.displayName(atPath: path)
+        let alert = NSAlert()
+        alert.messageText = failures.count == 1
+            ? "没能把“\(first.url.lastPathComponent)”放进“\(folder)”"
+            : "有 \(failures.count) 个项目没能放进“\(folder)”"
+        alert.informativeText = first.error.localizedDescription
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "好")
+        NSApp.activate()
+        alert.window.level = .modalPanel
+        alert.runModal()
     }
 
     func addFolderStack(_ url: URL) {
@@ -1412,6 +1601,7 @@ final class DockController: ObservableObject {
         if showsHint {
             settings.trayHintShows += 1
         }
+        openTrayShowsHint = showsHint
         let content = TrayStackView(
             appManager: appManager,
             theme: settings.appearanceTheme,
@@ -1562,29 +1752,79 @@ extension NSScreen {
     }
 }
 
-/// Checks whether a window of the frontmost app covers a screen rectangle (Cocoa coordinates).
-/// Uses only window bounds, which need no Screen Recording permission.
-enum WindowOverlapProbe {
-    static func frontmostAppOverlaps(_ rect: CGRect) -> Bool {
-        guard let frontmost = NSWorkspace.shared.frontmostApplication,
-              frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-              let primaryHeight = NSScreen.screens.first?.frame.maxY,
-              let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-                as? [[String: Any]] else { return false }
+/// The ordinary windows on screen right now, by bounds alone, which need no Screen Recording permission.
+struct OnScreenWindow {
+    let pid: pid_t
+    /// Cocoa coordinates (origin bottom-left of the primary display).
+    let frame: CGRect
 
-        let pid = frontmost.processIdentifier
-        for window in info {
-            guard (window[kCGWindowOwnerPID as String] as? pid_t) == pid,
+    static func all() -> [OnScreenWindow] {
+        guard let primaryHeight = NSScreen.screens.first?.frame.maxY,
+              let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else { return [] }
+        return info.compactMap { window in
+            guard let pid = window[kCGWindowOwnerPID as String] as? pid_t,
                   (window[kCGWindowLayer as String] as? Int) == 0,
                   (window[kCGWindowAlpha as String] as? Double ?? 1) > 0.01,
                   let boundsDict = window[kCGWindowBounds as String] as? NSDictionary,
-                  let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else { continue }
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else { return nil }
             // Quartz window bounds use a top-left origin on the primary display.
-            let cocoa = CGRect(x: bounds.minX, y: primaryHeight - bounds.maxY, width: bounds.width, height: bounds.height)
-            if cocoa.intersects(rect) {
-                return true
-            }
+            return OnScreenWindow(
+                pid: pid,
+                frame: CGRect(x: bounds.minX, y: primaryHeight - bounds.maxY, width: bounds.width, height: bounds.height)
+            )
         }
-        return false
+    }
+}
+
+/// Checks what the Dock's place on screen has under it.
+enum WindowOverlapProbe {
+    /// Whether a window of the frontmost app covers part of `rect`.
+    static func frontmostAppOverlaps(_ rect: CGRect) -> Bool {
+        guard let frontmost = NSWorkspace.shared.frontmostApplication,
+              frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return false }
+        return OnScreenWindow.all().contains { $0.pid == frontmost.processIdentifier && $0.frame.intersects(rect) }
+    }
+
+    /// Whether any app's window — OrbDock's own Preferences included — lies under `rect`. A sliver
+    /// at the edge of the bar doesn't count: nothing there is behind an icon.
+    static func anyWindowLies(under rect: CGRect) -> Bool {
+        OnScreenWindow.all().contains { coversEnough($0.frame, of: rect) }
+    }
+
+    static func coversEnough(_ window: CGRect, of rect: CGRect) -> Bool {
+        let overlap = window.intersection(rect)
+        return overlap.width >= 12 && overlap.height >= 12
+    }
+}
+
+/// Tells a full-screen app (a film, a game, a full-screen window) from a merely maximised one.
+enum FullScreenProbe {
+    /// - Parameters:
+    ///   - topInset: The camera housing's height, which full-screen windows stay below.
+    ///   - isSystemFullScreen: The active app is in macOS's own full-screen mode.
+    static func fills(window: CGRect, screen: CGRect, topInset: CGFloat, isSystemFullScreen: Bool) -> Bool {
+        let tolerance: CGFloat = 1
+        // Some players and games cover the whole display themselves, menu bar and all.
+        if window.insetBy(dx: -tolerance, dy: -tolerance).contains(screen) { return true }
+        // In macOS's full-screen mode the window may share the screen (Split View), so only its
+        // height counts. A maximised window can be just as tall, hence the check.
+        return isSystemFullScreen
+            && window.intersects(screen)
+            && window.minY <= screen.minY + tolerance
+            && window.maxY >= screen.maxY - topInset - tolerance
+    }
+
+    static func isFullScreen(on screen: NSScreen) -> Bool {
+        guard let frontmost = NSWorkspace.shared.frontmostApplication else { return false }
+        let isSystemFullScreen = NSApp.currentSystemPresentationOptions.contains(.fullScreen)
+        return OnScreenWindow.all().contains { window in
+            window.pid == frontmost.processIdentifier && fills(
+                window: window.frame,
+                screen: screen.frame,
+                topInset: screen.safeAreaInsets.top,
+                isSystemFullScreen: isSystemFullScreen
+            )
+        }
     }
 }

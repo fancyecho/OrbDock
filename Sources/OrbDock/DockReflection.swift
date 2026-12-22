@@ -35,13 +35,40 @@ struct ReflectionGeometry: Equatable {
     let lift: CGFloat
     /// Length of the reflection frame, from where it starts behind the tile to the bar's edge.
     let length: CGFloat
-    /// Where the fade begins, as a fraction of `length` (the waterline).
-    let fadeStart: CGFloat
+    /// How strong the reflection is along `length` (0…1), from the waterline out.
+    ///
+    /// The running light shares this band, and it carries meaning where the reflection is only
+    /// atmosphere: the reflection is all but gone by the light's near side.
+    let fade: [FadeStop]
+
+    struct FadeStop: Equatable {
+        let location: CGFloat
+        let opacity: Double
+    }
+
+    /// Clearance between the light's centre and where the reflection must have died down.
+    static let lightClearance: CGFloat = 3
+    /// What is left of the reflection beside the light.
+    static let opacityAtLight = 0.12
 
     init(tileSize: CGFloat, band: CGFloat, scale: CGFloat, contentInset: CGFloat) {
-        lift = tileSize * contentInset * (1 + Self.squash)
-        length = max(band, 0) / max(scale, 0.01) + lift
-        fadeStart = length > 0 ? lift / length : 0
+        let scale = max(scale, 0.01)
+        let lift = tileSize * contentInset * (1 + Self.squash)
+        let length = max(band, 0) / scale + lift
+        self.lift = lift
+        self.length = length
+        func stop(_ distance: CGFloat, _ opacity: Double) -> FadeStop {
+            FadeStop(location: length > 0 ? min(max(distance / length, 0), 1) : 0, opacity: opacity)
+        }
+        let waterline = tileSize * contentInset * Self.squash
+        let light = lift + (DockLayoutMetrics.lightDistance - Self.lightClearance) / scale
+        fade = [
+            stop(0, 1),
+            stop(waterline, 1),
+            stop((waterline + light) / 2, 0.6),
+            stop(light, Self.opacityAtLight),
+            stop(length, 0),
+        ]
     }
 }
 
@@ -121,16 +148,9 @@ private struct DockReflectionModifier: ViewModifier {
             .opacity(style == .lake ? 0.55 : 0.5)
     }
 
-    /// Opaque at the waterline, half strength by 40% of the way out, gone at the bar's edge.
     private func fade(geometry: ReflectionGeometry) -> LinearGradient {
-        let start = geometry.fadeStart
-        return LinearGradient(
-            stops: [
-                .init(color: .black, location: 0),
-                .init(color: .black, location: start),
-                .init(color: .black.opacity(0.5), location: start + (1 - start) * 0.4),
-                .init(color: .clear, location: 1),
-            ],
+        LinearGradient(
+            stops: geometry.fade.map { .init(color: .black.opacity($0.opacity), location: $0.location) },
             startPoint: frameAlignment.unitPoint,
             endPoint: frameAlignment.opposite
         )
@@ -205,9 +225,10 @@ private struct LakeRipple: ViewModifier {
 
     @State private var pulseStart: Date?
 
-    private static let restingAmplitude: CGFloat = 1.35
-    private static let pulseAmplitude: CGFloat = 2.0
-    private static let wavelength: CGFloat = 3.0
+    /// Gentle enough at rest that the reflection's sides sway instead of turning into saw teeth.
+    private static let restingAmplitude: CGFloat = 1.1
+    private static let pulseAmplitude: CGFloat = 2.4
+    private static let wavelength: CGFloat = 4.4
     private static let pulseDuration: TimeInterval = 1.4
 
     func body(content: Content) -> some View {

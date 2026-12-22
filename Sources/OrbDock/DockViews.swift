@@ -171,7 +171,8 @@ struct DockRootView: View {
     // MARK: Edge Hint
 
     private var showsEdgeHint: Bool {
-        settings.showEdgeHint && !controller.isShown && settings.visibilityPolicy != .alwaysShow
+        settings.showEdgeHint && !controller.isShown && !controller.isUnderFullScreenApp
+            && settings.visibilityPolicy != .alwaysShow
     }
 
     // MARK: Tooltip
@@ -249,6 +250,8 @@ struct DockRootView: View {
             return appManager.item(withID: id)?.icon ?? NSImage()
         case .externalApplication(let url), .externalFolder(let url):
             return NSWorkspace.shared.icon(forFile: url.path)
+        case .dockFolder(let path):
+            return files.folderIcon(for: path)
         }
     }
 }
@@ -325,7 +328,7 @@ struct DockBarView: View {
         return Color.clear
             .frame(width: rect.width, height: rect.height)
             .orbGlass(theme: settings.appearanceTheme, in: DockBarShape(), fallbackCornerRadius: cornerRadius(for: layout),
-                      crystalWhenClear: true)
+                      crystalWhenClear: true, isOverWindow: controller.isOverWindow)
             .position(x: rect.midX, y: rect.midY)
             .animation(Self.magnifySpring, value: CGSize(width: reach.start, height: reach.end))
             .animation(isShown ? DockEmergeMotion.grow : DockEmergeMotion.shrink, value: isShown)
@@ -400,7 +403,7 @@ struct DockBarView: View {
             .scaleEffect(scale, anchor: anchor)
             .animation(.spring(response: 0.2, dampingFraction: 0.82), value: scale)
         case .folder(let path):
-            if path == DockPanelMetrics.externalFolderPlaceholderID {
+            if path == DockPanelMetrics.externalFolderPlaceholderID || path == controller.dragState?.draggedFolderPath {
                 Color.clear
             } else {
                 FolderStackTileView(
@@ -409,6 +412,7 @@ struct DockBarView: View {
                     iconSize: slot.iconSize,
                     isOpen: controller.openStack == slot.kind,
                     isPressed: isPressed,
+                    isDropTarget: isDropTarget,
                     displayMode: settings.displayMode(forFolder: path),
                     reflection: reflection
                 )
@@ -554,7 +558,7 @@ struct AppTileView: View {
 
     /// The light sits in the band between the icon and the screen edge.
     private var lightOffset: CGSize {
-        let distance = iconSize / 2 + DockLayoutMetrics.crossPadding / 2 + 1.5
+        let distance = iconSize / 2 + DockLayoutMetrics.lightDistance
         switch edge {
         case .bottom: return CGSize(width: 0, height: distance)
         case .left: return CGSize(width: -distance, height: 0)
@@ -608,7 +612,18 @@ struct RunningLight: View {
                 .frame(width: vertical ? 4 : coreLength, height: vertical ? coreLength : 4)
                 .overlay {
                     if state == .hidden {
-                        Capsule().strokeBorder(neutral.opacity(isDark ? 0.55 : 0.32), lineWidth: 1)
+                        Capsule().strokeBorder(neutral.opacity(isDark ? 0.7 : 0.5), lineWidth: 1)
+                    }
+                }
+                .background {
+                    // A breath of the opposite tone, unseen until the glass takes on the dot's own:
+                    // a dark dot over a dark window, a white one over a page. Soft, because an
+                    // outline would read as the hollow ring of a hidden app.
+                    if state == .running {
+                        Capsule()
+                            .fill(isDark ? Color.black.opacity(0.3) : Color.white.opacity(0.6))
+                            .padding(-2)
+                            .blur(radius: 1.5)
                     }
                 }
                 .shadow(color: glowColor.opacity(haloOpacity), radius: isStrong ? 4 : 2)
@@ -638,7 +653,7 @@ struct RunningLight: View {
         case .off, .hidden: return .clear
         case .active, .launching: return .accentColor
         case .attention: return OrbAccents.transientAmber
-        case .running: return neutral.opacity(isDark ? 0.78 : 0.42)
+        case .running: return neutral.opacity(isDark ? 0.85 : 0.58)
         }
     }
 
@@ -799,6 +814,7 @@ private struct FolderStackTileView: View {
     let iconSize: CGFloat
     let isOpen: Bool
     let isPressed: Bool
+    let isDropTarget: Bool
     let displayMode: FolderDisplayMode
     let reflection: DockReflectionConfig
 
@@ -852,6 +868,8 @@ private struct FolderStackTileView: View {
             }
         }
         .dockReflection(reflection, tileSize: iconSize, pulse: isPressed, wave: arrivalSerial)
+        .scaleEffect(isDropTarget ? 1.12 : 1, anchor: anchor)
+        .animation(.spring(response: 0.22, dampingFraction: 0.7), value: isDropTarget)
         .onChange(of: arrivalSerial) { _, serial in
             startDrop(serial)
         }

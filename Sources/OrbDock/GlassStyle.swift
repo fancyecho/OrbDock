@@ -35,6 +35,8 @@ struct OrbGlassModifier<S: InsettableShape>: ViewModifier {
     /// Draw "晶莹通透" as see-through crystal (the Dock bar) rather than glass. Surfaces that
     /// carry text keep frosted glass so they stay legible over any wallpaper.
     var crystalWhenClear = false
+    /// Windows lie under the crystal: it frosts over so their text doesn't run through the icons.
+    var isOverWindow = false
 
     @ObservedObject private var settings = OrbDockSettings.shared
     @Environment(\.colorScheme) private var colorScheme
@@ -44,7 +46,10 @@ struct OrbGlassModifier<S: InsettableShape>: ViewModifier {
         if theme == .clearGlass && crystalWhenClear {
             if #available(macOS 26.0, *), ClearDockGlassView.isSupported {
                 content
-                    .background { ClearDockGlass() }
+                    .background {
+                        FrostingGlass(frost: isOverWindow ? 1 : 0)
+                            .animation(.easeInOut(duration: 0.25), value: isOverWindow)
+                    }
                     .overlay {
                         if settings.softenGlassRim {
                             rimSoftener
@@ -52,7 +57,7 @@ struct OrbGlassModifier<S: InsettableShape>: ViewModifier {
                     }
             } else {
                 content.background {
-                    CrystalGlass(shape: shape, softRim: settings.softenGlassRim)
+                    CrystalGlass(shape: shape, softRim: settings.softenGlassRim, isFrosted: isOverWindow)
                 }
             }
         } else if #available(macOS 26.0, *) {
@@ -134,7 +139,8 @@ extension View {
         fallbackCornerRadius: CGFloat = 24,
         morphID: String? = nil,
         in namespace: Namespace.ID? = nil,
-        crystalWhenClear: Bool = false
+        crystalWhenClear: Bool = false,
+        isOverWindow: Bool = false
     ) -> some View {
         modifier(OrbGlassModifier(
             theme: theme,
@@ -143,7 +149,8 @@ extension View {
             fallbackCornerRadius: fallbackCornerRadius,
             glassID: morphID,
             namespace: namespace,
-            crystalWhenClear: crystalWhenClear
+            crystalWhenClear: crystalWhenClear,
+            isOverWindow: isOverWindow
         ))
     }
 
@@ -178,15 +185,25 @@ final class ClearDockGlassView: NSGlassEffectView {
     static var isSupported: Bool { NSClassFromString("CABackdropLayer") != nil }
 
     /// Shader overrides, measured against the native Dock on a real wallpaper.
-    static func tuning(isDark: Bool) -> [String: Any] {
-        [
-            "inputBlurRadius": 0.2,
-            "inputInnerRefractionAmount": -14,
+    ///
+    /// `frost` runs from 0, crystal over the desktop, to 1, over windows: there the glass blurs
+    /// until text beneath is only tone, so icons, badges and running lights keep a calm ground.
+    static func tuning(isDark: Bool, frost: Double) -> [String: Double] {
+        func blend(_ clear: Double, _ frosted: Double) -> Double { clear + (frosted - clear) * frost }
+        return [
+            "inputBlurRadius": blend(0.2, 7),
+            // Bending sharp text at the rim is what turned it into black specks.
+            "inputInnerRefractionAmount": blend(-14, -8),
             "inputInnerRefractionHeight": 9,
             // A touch of lift reads as glass on light wallpapers; in the dark it reads as haze.
-            "inputFaceColorMatrixBlack": isDark ? 0.0 : 0.06,
+            "inputFaceColorMatrixBlack": isDark ? 0.0 : blend(0.06, 0.12),
             "inputFaceColorMatrixSaturation": 1.12,
         ]
+    }
+
+    /// See `tuning(isDark:frost:)`.
+    var frost: Double = 0 {
+        didSet { if frost != oldValue { applyTuning() } }
     }
 
     override init(frame frameRect: NSRect) {
@@ -229,7 +246,7 @@ final class ClearDockGlassView: NSGlassEffectView {
         isApplyingTuning = true
         defer { isApplyingTuning = false }
         let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        let tuning = Self.tuning(isDark: isDark)
+        let tuning = Self.tuning(isDark: isDark, frost: frost)
         for backdrop in Self.backdropLayers(in: layer) {
             watch(backdrop)
             if (backdrop.value(forKey: "scale") as? NSNumber)?.doubleValue != 1 {
@@ -238,7 +255,7 @@ final class ClearDockGlassView: NSGlassEffectView {
             for (key, value) in tuning {
                 let path = "filters.glassBackground.\(key)"
                 let current = (backdrop.value(forKeyPath: path) as? NSNumber)?.doubleValue
-                if current != (value as? NSNumber)?.doubleValue {
+                if current != value {
                     backdrop.setValue(value, forKeyPath: path)
                 }
             }
@@ -263,12 +280,30 @@ final class ClearDockGlassView: NSGlassEffectView {
 
 @available(macOS 26.0, *)
 struct ClearDockGlass: NSViewRepresentable {
+    var frost: Double = 0
+
     func makeNSView(context: Context) -> ClearDockGlassView {
         ClearDockGlassView(frame: .zero)
     }
 
     func updateNSView(_ view: ClearDockGlassView, context: Context) {
+        view.frost = frost
         view.needsLayout = true
+    }
+}
+
+/// `ClearDockGlass` whose frost can animate: SwiftUI steps `frost` each frame, and the shader follows.
+@available(macOS 26.0, *)
+private struct FrostingGlass: View, Animatable {
+    var frost: Double
+
+    var animatableData: Double {
+        get { frost }
+        set { frost = newValue }
+    }
+
+    var body: some View {
+        ClearDockGlass(frost: frost)
     }
 }
 
@@ -283,6 +318,8 @@ struct CrystalGlass<S: InsettableShape>: View {
     let shape: S
     /// Follows "柔化玻璃边缘高光": a quieter rim.
     let softRim: Bool
+    /// Over windows the wash thickens until their text no longer shows through.
+    var isFrosted = false
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -291,7 +328,8 @@ struct CrystalGlass<S: InsettableShape>: View {
         let rim = softRim ? 0.6 : 0.85
         ZStack {
             shape.fill(.ultraThinMaterial)
-                .opacity(isDark ? 0.6 : 0.5)
+                .opacity(isFrosted ? 1 : (isDark ? 0.6 : 0.5))
+                .animation(.easeInOut(duration: 0.25), value: isFrosted)
             shape.inset(by: 1.5)
                 .fill(LinearGradient(
                     colors: [.white.opacity(isDark ? 0.10 : 0.18), .white.opacity(0)],

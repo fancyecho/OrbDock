@@ -9,16 +9,50 @@ final class PopoverPresentation: ObservableObject {
     @Published var isPresented = false
 }
 
+/// Where a stack's panel sits: a fixed gap from the Dock, centred on its tile, kept on screen.
+enum DockPopoverPlacement {
+    static let gap: CGFloat = 12
+    /// How close the glass may come to the edges of the usable screen area.
+    static let screenInset: CGFloat = 8
+
+    /// The panel window's frame, which is `margin` larger than the glass on every side.
+    static func windowFrame(size: CGSize, anchor: CGRect, edge: DockEdge, visible: CGRect, margin: CGFloat) -> CGRect {
+        let total = CGSize(width: size.width + margin * 2, height: size.height + margin * 2)
+        var origin: CGPoint
+        switch edge {
+        case .bottom:
+            origin = CGPoint(x: anchor.midX - total.width / 2, y: anchor.maxY + gap - margin)
+        case .left:
+            origin = CGPoint(x: anchor.maxX + gap - margin, y: anchor.midY - total.height / 2)
+        case .right:
+            origin = CGPoint(x: anchor.minX - gap - size.width - margin, y: anchor.midY - total.height / 2)
+        }
+        origin.x = min(max(origin.x, visible.minX - margin + screenInset), visible.maxX - total.width + margin - screenInset)
+        origin.y = min(max(origin.y, visible.minY - margin + screenInset), visible.maxY - total.height + margin - screenInset)
+        return CGRect(origin: origin, size: total)
+    }
+
+    /// The side of the panel that faces the Dock.
+    static func dockSide(_ edge: DockEdge) -> (anchor: UnitPoint, alignment: Alignment) {
+        switch edge {
+        case .bottom: return (.bottom, .bottom)
+        case .left: return (.leading, .leading)
+        case .right: return (.trailing, .trailing)
+        }
+    }
+}
+
 /// A glass panel that grows out of a Dock tile (Downloads stack and future stacks).
 final class DockPopoverController {
     static let shadowMargin: CGFloat = 26
-    private static let gap: CGFloat = 12
 
     var onClose: (() -> Void)?
 
     private var panel: DockPanel?
     private let presentation = PopoverPresentation()
     private var closeWorkItem: DispatchWorkItem?
+    /// Where the open panel hangs, so it can be placed again when its content changes size.
+    private var placement: (anchor: CGRect, edge: DockEdge, visible: CGRect)?
 
     var isShown: Bool { panel != nil && presentation.isPresented }
 
@@ -32,28 +66,12 @@ final class DockPopoverController {
         closeWorkItem = nil
         panel?.orderOut(nil)
 
-        let margin = Self.shadowMargin
-        let total = CGSize(width: size.width + margin * 2, height: size.height + margin * 2)
-        let visible = screen.visibleFrame
-        var origin: CGPoint
-        let growAnchor: UnitPoint
-        switch edge {
-        case .bottom:
-            origin = CGPoint(x: anchor.midX - total.width / 2, y: anchor.maxY + Self.gap - margin)
-            growAnchor = .bottom
-        case .left:
-            origin = CGPoint(x: anchor.maxX + Self.gap - margin, y: anchor.midY - total.height / 2)
-            growAnchor = .leading
-        case .right:
-            origin = CGPoint(x: anchor.minX - Self.gap - size.width - margin, y: anchor.midY - total.height / 2)
-            growAnchor = .trailing
-        }
-        let inset: CGFloat = 8
-        origin.x = min(max(origin.x, visible.minX - margin + inset), visible.maxX - total.width + margin - inset)
-        origin.y = min(max(origin.y, visible.minY - margin + inset), visible.maxY - total.height + margin - inset)
+        placement = (anchor, edge, screen.visibleFrame)
+        let frame = windowFrame(for: size, anchor: anchor, edge: edge, visible: screen.visibleFrame)
+        let dockSide = DockPopoverPlacement.dockSide(edge)
 
         let panel = DockPanel(
-            contentRect: CGRect(origin: origin, size: total),
+            contentRect: frame,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -68,16 +86,18 @@ final class DockPopoverController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
 
         presentation.isPresented = false
-        let root = PopoverContainer(presentation: presentation, anchor: growAnchor) {
+        // Held against the Dock's side of the window: if the content changes size before the window
+        // does, it still never drifts away from the Dock.
+        let root = PopoverContainer(presentation: presentation, anchor: dockSide.anchor) {
             content
         }
-        .padding(margin)
-        .frame(width: total.width, height: total.height)
+        .padding(Self.shadowMargin)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: dockSide.alignment)
 
         let hosting = FirstMouseHostingView(rootView: root)
         hosting.sizingOptions = []
         panel.contentView = hosting
-        panel.setFrame(CGRect(origin: origin, size: total), display: true)
+        panel.setFrame(frame, display: true)
         panel.orderFrontRegardless()
         self.panel = panel
 
@@ -86,6 +106,18 @@ final class DockPopoverController {
                 presentation.isPresented = true
             }
         }
+    }
+
+    /// Refits the open panel to its content (a file was deleted, an app quit).
+    func resize(to size: CGSize) {
+        guard let panel, let placement else { return }
+        let frame = windowFrame(for: size, anchor: placement.anchor, edge: placement.edge, visible: placement.visible)
+        guard frame != panel.frame else { return }
+        panel.setFrame(frame, display: true)
+    }
+
+    private func windowFrame(for size: CGSize, anchor: CGRect, edge: DockEdge, visible: CGRect) -> CGRect {
+        DockPopoverPlacement.windowFrame(size: size, anchor: anchor, edge: edge, visible: visible, margin: Self.shadowMargin)
     }
 
     func close() {

@@ -62,6 +62,75 @@ struct FolderStack: Equatable {
     }
 }
 
+/// What happens to files dropped onto a folder stack. Mirrors Finder: moved within a volume, copied
+/// across volumes or while ⌥ is held, and never over something already there.
+enum FolderDrop {
+    enum Action: Equatable {
+        case move
+        case copy
+    }
+
+    /// The files a folder can take: not those already in it, nor the folder itself or one around it.
+    static func accepted(_ urls: [URL], into folder: URL) -> [URL] {
+        let target = folder.resolvingSymlinksInPath().path
+        return urls.filter { url in
+            // Only the folder around it is resolved: a dropped alias moves itself, not its target.
+            let parent = url.standardizedFileURL.deletingLastPathComponent().resolvingSymlinksInPath()
+            let source = parent.appendingPathComponent(url.lastPathComponent).path
+            return parent.path != target && source != target && !target.hasPrefix(source + "/")
+        }
+    }
+
+    /// `allowed` is the drag's operation mask, which macOS already narrows to the keys held:
+    /// ⌥ leaves only copy, ⌘ only generic (a move, wherever the files come from).
+    static func action(allowed: NSDragOperation, isSameVolume: Bool) -> Action? {
+        if allowed.contains(.move), isSameVolume || !allowed.contains(.copy) { return .move }
+        if allowed.contains(.copy) { return .copy }
+        return allowed.contains(.generic) ? .move : nil
+    }
+
+    /// A free name in Finder's style: "报告.pdf", then "报告 2.pdf", "报告 3.pdf"…
+    static func freeName(for name: String, isTaken: (String) -> Bool) -> String {
+        guard isTaken(name) else { return name }
+        let base = (name as NSString).deletingPathExtension
+        let ext = (name as NSString).pathExtension
+        var number = 2
+        while true {
+            let candidate = ext.isEmpty ? "\(base) \(number)" : "\(base) \(number).\(ext)"
+            if !isTaken(candidate) { return candidate }
+            number += 1
+        }
+    }
+
+    static func isSameVolume(_ urls: [URL], as folder: URL) -> Bool {
+        func volume(_ url: URL) -> NSObject? {
+            (try? url.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier as? NSObject
+        }
+        guard let target = volume(folder) else { return false }
+        return urls.allSatisfy { volume($0)?.isEqual(target) == true }
+    }
+
+    /// Moves or copies the files in, returning those that could not be, with the reason.
+    static func perform(_ action: Action, _ urls: [URL], into folder: URL) -> [(url: URL, error: Error)] {
+        let files = FileManager.default
+        return accepted(urls, into: folder).compactMap { url in
+            let name = freeName(for: url.lastPathComponent) {
+                files.fileExists(atPath: folder.appendingPathComponent($0).path)
+            }
+            let destination = folder.appendingPathComponent(name)
+            do {
+                switch action {
+                case .move: try files.moveItem(at: url, to: destination)
+                case .copy: try files.copyItem(at: url, to: destination)
+                }
+                return nil
+            } catch {
+                return (url, error)
+            }
+        }
+    }
+}
+
 /// Backs the folder stacks and the Trash tile.
 ///
 /// Folder access is deferred until the Dock is first shown, so macOS privacy prompts (Downloads,
@@ -83,6 +152,8 @@ final class FileStackManager: ObservableObject {
     let trashURL: URL? = FileManager.default.urls(for: .trashDirectory, in: .userDomainMask).first
 
     private let ioQueue = DispatchQueue(label: "com.orbdock.files", qos: .utility)
+    /// Apart from `ioQueue`, so a long copy never holds up the stacks.
+    private let transferQueue = DispatchQueue(label: "com.orbdock.transfers", qos: .userInitiated)
     private var folders: [FolderStack] = []
     private var watchers: [String: DispatchSourceFileSystemObject] = [:]
     private var pendingRefreshes: [String: DispatchWorkItem] = [:]
@@ -342,6 +413,15 @@ final class FileStackManager: ObservableObject {
 
     func openFolder(_ path: String) {
         NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true))
+    }
+
+    /// Puts dropped files into a stacked folder; its watcher then shows them landing.
+    func drop(_ urls: [URL], into path: String, action: FolderDrop.Action, onFailure: @escaping ([(url: URL, error: Error)]) -> Void) {
+        transferQueue.async {
+            let failures = FolderDrop.perform(action, urls, into: URL(fileURLWithPath: path, isDirectory: true))
+            guard !failures.isEmpty else { return }
+            DispatchQueue.main.async { onFailure(failures) }
+        }
     }
 
     func openTrash() {

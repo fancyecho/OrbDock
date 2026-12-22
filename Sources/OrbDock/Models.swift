@@ -383,6 +383,21 @@ final class OrbDockSettings: ObservableObject {
         FolderDisplayMode(rawValue: folderDisplayModes[path] ?? "") ?? .stack
     }
 
+    /// Moves a stack to a position among the `visible` ones, leaving the rest (folders on a disk
+    /// that is not mounted right now) where they are.
+    func moveFolderStack(_ path: String, toVisibleIndex index: Int, among visible: [String]) {
+        let moved = Self.reordered(folderStacks, moving: path, toVisibleIndex: index, among: visible)
+        if moved != folderStacks { folderStacks = moved }
+    }
+
+    static func reordered(_ stacks: [String], moving path: String, toVisibleIndex index: Int, among visible: [String]) -> [String] {
+        guard visible.contains(path) else { return stacks }
+        var order = visible.filter { $0 != path }
+        order.insert(path, at: min(max(index, 0), order.count))
+        var next = order.makeIterator()
+        return stacks.map { visible.contains($0) ? next.next() ?? $0 : $0 }
+    }
+
     /// Stops tracking a folder that is no longer stacked.
     func removeFolderStack(_ path: String) {
         folderStacks.removeAll { $0 == path }

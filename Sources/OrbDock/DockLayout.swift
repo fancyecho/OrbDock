@@ -55,6 +55,8 @@ enum DockLayoutMetrics {
     static let crossPadding: CGFloat = 9
     /// Band between the icons and the screen edge that holds the running-state light.
     static let indicatorBand: CGFloat = 6
+    /// The running light's centre, measured out from the icon's frame.
+    static let lightDistance: CGFloat = crossPadding / 2 + 1.5
     static let dividerExtent: CGFloat = 15
     static let minimumIconSize: CGFloat = 16
     static let minimumLength: CGFloat = 72
@@ -192,5 +194,18 @@ struct DockLayout: Equatable {
             .filter { $0.section == .pinned && $0.kind.appID != excludedID }
             .filter { $0.mainCenter(vertical: isVertical) < offset }
             .count
+    }
+
+    /// The same for a folder stack among the stacks.
+    func folderInsertionIndex(forMainOffset offset: CGFloat, excluding excludedPath: String) -> Int {
+        slots
+            .filter { slot in slot.kind.folderPath.map { $0 != excludedPath } ?? false }
+            .filter { $0.mainCenter(vertical: isVertical) < offset }
+            .count
+    }
+
+    /// Whether a main-axis offset is over the middle of a tile rather than near its neighbours.
+    func isOverMiddle(of slot: DockSlot, mainOffset: CGFloat) -> Bool {
+        abs(slot.mainCenter(vertical: isVertical) - mainOffset) < slot.iconSize * 0.3
     }
 }

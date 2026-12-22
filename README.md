@@ -19,12 +19,12 @@ OrbDock 不做启动器（那是 Raycast 的事），它只管“你手边已经
 - **菜单栏托盘**：正在运行的菜单栏和后台应用收纳在一个和应用图标等大的托盘图块里。点开后列出每个应用的名字，点一下就弹出它的菜单栏菜单，被刘海挡住的图标也能用；常用的可以固定到 Dock，一键直达。
 - **未读角标**：和原生 Dock 一样显示邮件、聊天等应用的未读数。
 - **请求注意**：有应用等你处理时（弹出对话框、来电等），它的图标会像原生 Dock 一样弹跳，运行指示灯变成琥珀色；Dock 隐藏时，图标会从屏幕边缘探出来。
-- **文件夹堆栈和废纸篓**：默认放着“下载”，也可以像原生 Dock 一样把任意文件夹从访达拖进来（或在偏好设置里添加），每个堆栈可以选排序方式。点开是一个带缩略图的网格，文件可以直接拖出去；把文件拖到废纸篓即可删除，右键可以清倒废纸篓。
+- **文件夹堆栈和废纸篓**：默认放着“下载”，也可以像原生 Dock 一样把任意文件夹从访达拖进来（或在偏好设置里添加），每个堆栈可以选排序方式。点开是一个带缩略图的网格，文件可以直接拖出去；把文件拖到堆栈上就会移进那个文件夹（按住 ⌥ 则是复制，重名时自动改名，不会覆盖）；把文件拖到废纸篓即可删除，右键可以清倒废纸篓。
 
 **手感接近原生，又多一点。**
 
 - 悬停放大可调到 2 倍，放大的图标会把两边的图标推开，玻璃条随之伸展，不会互相遮挡。
-- 拖动图标排序，拖出 Dock 移除；从访达把应用拖进来即固定。
+- 拖动应用图标或文件夹堆栈排序，拖出 Dock 移除；从访达把应用拖进来即固定。
 - 把文件拖到应用图标上，用那个应用打开。
 - 右键列出应用的所有窗口；按住 ⌥ 可强制退出。
 - ⌘ 点击在访达中显示，⌥ 点击隐藏应用。
@@ -57,8 +57,10 @@ OrbDock 不做启动器（那是 Raycast 的事），它只管“你手边已经
 开启“隐藏原生 macOS Dock”前，OrbDock 会先备份系统原有的 Dock 设置；关闭这个开关或退出 OrbDock 时（默认会自动恢复）会原样还原。如果卸载前忘了关闭，可以在终端手动恢复：
 
 ```bash
-defaults delete com.apple.dock autohide-delay; defaults delete com.apple.dock autohide-time-modifier; defaults write com.apple.dock autohide -bool false; killall Dock
+defaults delete com.apple.dock autohide-delay; defaults delete com.apple.dock autohide-time-modifier; defaults delete com.apple.dock tilesize; defaults delete com.apple.dock magnification; defaults write com.apple.dock autohide -bool false; killall Dock
 ```
+
+手动恢复会让 Dock 的图标大小和放大效果回到系统默认值，可以在「系统设置 → 桌面与程序坞」里再调；提示某一项不存在可以忽略。
 
 ## 从源码编译
 

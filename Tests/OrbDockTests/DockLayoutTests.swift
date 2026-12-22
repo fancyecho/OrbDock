@@ -147,6 +147,21 @@ final class DockLayoutTests: XCTestCase {
         XCTAssertEqual(layout.pinnedInsertionIndex(forMainOffset: pinned[1].iconCenter.x + 1, excluding: "finder"), 1)
     }
 
+    func testFolderInsertionIndexCountsOnlyTheOtherStacks() {
+        let layout = DockLayout.make(input(folders: ["/a", "/b", "/c"]))
+        let centers = layout.slots.filter { $0.kind.folderPath != nil }.map(\.iconCenter.x)
+        XCTAssertEqual(layout.folderInsertionIndex(forMainOffset: 0, excluding: "/a"), 0)
+        XCTAssertEqual(layout.folderInsertionIndex(forMainOffset: centers[1] + 1, excluding: "/a"), 1)
+        XCTAssertEqual(layout.folderInsertionIndex(forMainOffset: layout.length, excluding: "/a"), 2, "never past the Trash")
+    }
+
+    func testOnlyTheMiddleOfATileCountsAsHoldingSomethingOverIt() {
+        let layout = DockLayout.make(input())
+        let slot = layout.slot(for: .folder("/Users/me/Downloads"))!
+        XCTAssertTrue(layout.isOverMiddle(of: slot, mainOffset: slot.iconCenter.x + 8))
+        XCTAssertFalse(layout.isOverMiddle(of: slot, mainOffset: slot.frame.minX + 2))
+    }
+
     func testPinnedSectionEndMarksTheFirstDivider() {
         let layout = DockLayout.make(input())
         XCTAssertEqual(layout.pinnedSectionEnd + DockLayoutMetrics.dividerExtent / 2, layout.dividerOffsets[0], accuracy: 0.001)

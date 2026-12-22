@@ -116,33 +116,73 @@ final class SystemDockManager: ObservableObject {
     }
 
     var isSystemDockShrunk: Bool {
-        let dockDefaults = UserDefaults(suiteName: "com.apple.dock")
-        let tileSize = dockDefaults?.double(forKey: "tilesize") ?? 0
-        let magnifies = dockDefaults?.bool(forKey: "magnification") ?? false
-        return tileSize > 0 && tileSize <= Self.shrunkTileSize + 0.5 && !magnifies
+        LiveDockValues.read().isShrunkByOrbDock
+    }
+
+    /// The `com.apple.dock` values OrbDock changes, as they are right now (nil when not set).
+    struct LiveDockValues: Equatable {
+        var autohide: Bool?
+        var delay: Double?
+        var modifier: Double?
+        var tileSize: Double?
+        var magnification: Bool?
+
+        /// Already hidden the way only OrbDock hides it.
+        var isHiddenByOrbDock: Bool { autohide == true && (delay ?? 0) >= 100 }
+
+        var isShrunkByOrbDock: Bool {
+            guard let tileSize else { return false }
+            return tileSize > 0 && tileSize <= SystemDockManager.shrunkTileSize + 0.5 && magnification != true
+        }
+
+        static func read() -> LiveDockValues {
+            let dock = UserDefaults(suiteName: "com.apple.dock")
+            return LiveDockValues(
+                autohide: dock?.object(forKey: "autohide") as? Bool,
+                delay: (dock?.object(forKey: "autohide-delay") as? NSNumber)?.doubleValue,
+                modifier: (dock?.object(forKey: "autohide-time-modifier") as? NSNumber)?.doubleValue,
+                tileSize: (dock?.object(forKey: "tilesize") as? NSNumber)?.doubleValue,
+                magnification: (dock?.object(forKey: "magnification") as? NSNumber)?.boolValue
+            )
+        }
+    }
+
+    /// The user's genuine pre-OrbDock state. The autohide values are saved once; the icon size and
+    /// magnification are added to an older backup that predates them (OrbDock never touched those,
+    /// so they are still the user's own).
+    ///
+    /// With no backup but a Dock that OrbDock already hid (its settings were deleted, say), the live
+    /// values are OrbDock's own: they count as unset, so restoring gives a normal Dock again.
+    static func backup(existing: DockBackup?, live: LiveDockValues) -> DockBackup {
+        var genuine = live
+        if existing == nil, live.isHiddenByOrbDock {
+            genuine.autohide = nil
+            genuine.delay = nil
+            genuine.modifier = nil
+            if live.isShrunkByOrbDock {
+                genuine.tileSize = nil
+                genuine.magnification = nil
+            }
+        }
+        var backup = existing ?? DockBackup(
+            hadAutohide: genuine.autohide != nil,
+            autohideValue: genuine.autohide ?? false,
+            hadDelay: genuine.delay != nil,
+            delayValue: genuine.delay ?? 0,
+            hadModifier: genuine.modifier != nil,
+            modifierValue: genuine.modifier ?? 0.5
+        )
+        if backup.tileSize == nil {
+            backup.tileSize = StoredValue(isSet: genuine.tileSize != nil, value: genuine.tileSize ?? 0)
+        }
+        if backup.magnification == nil {
+            backup.magnification = StoredValue(isSet: genuine.magnification != nil, value: genuine.magnification ?? false)
+        }
+        return backup
     }
 
     private func applyCompleteHide() -> String? {
-        // Back up the user's genuine pre-OrbDock state before overwriting anything. The autohide
-        // values are saved once; the icon size and magnification are added to an older backup
-        // that predates them (OrbDock never touched those, so they are still the user's own).
-        let dockDefaults = UserDefaults(suiteName: "com.apple.dock")
-        var backup = storedBackup ?? DockBackup(
-            hadAutohide: dockDefaults?.object(forKey: "autohide") != nil,
-            autohideValue: dockDefaults?.object(forKey: "autohide") as? Bool ?? false,
-            hadDelay: dockDefaults?.object(forKey: "autohide-delay") != nil,
-            delayValue: (dockDefaults?.object(forKey: "autohide-delay") as? NSNumber)?.doubleValue ?? 0,
-            hadModifier: dockDefaults?.object(forKey: "autohide-time-modifier") != nil,
-            modifierValue: (dockDefaults?.object(forKey: "autohide-time-modifier") as? NSNumber)?.doubleValue ?? 0.5
-        )
-        if backup.tileSize == nil {
-            let tileSize = dockDefaults?.object(forKey: "tilesize") as? NSNumber
-            backup.tileSize = StoredValue(isSet: tileSize != nil, value: tileSize?.doubleValue ?? 0)
-        }
-        if backup.magnification == nil {
-            let magnification = dockDefaults?.object(forKey: "magnification") as? NSNumber
-            backup.magnification = StoredValue(isSet: magnification != nil, value: magnification?.boolValue ?? false)
-        }
+        let backup = Self.backup(existing: storedBackup, live: .read())
         if let data = try? JSONEncoder().encode(backup) {
             UserDefaults.standard.set(data, forKey: backupKey)
         }
@@ -166,57 +206,70 @@ final class SystemDockManager: ObservableObject {
         UserDefaults.standard.data(forKey: backupKey).flatMap { try? JSONDecoder().decode(DockBackup.self, from: $0) }
     }
 
+    /// One `defaults` call that puts a `com.apple.dock` value back.
+    struct RestoreStep: Equatable {
+        let arguments: [String]
+        /// Deleting a key that is already gone fails harmlessly; a write must succeed.
+        let mustSucceed: Bool
+
+        static func write(_ key: String, _ type: String, _ value: String) -> RestoreStep {
+            RestoreStep(arguments: ["write", "com.apple.dock", key, type, value], mustSucceed: true)
+        }
+
+        static func delete(_ key: String) -> RestoreStep {
+            RestoreStep(arguments: ["delete", "com.apple.dock", key], mustSucceed: false)
+        }
+    }
+
+    static func restoreSteps(from backup: DockBackup?, live: LiveDockValues) -> [RestoreStep] {
+        guard let backup else {
+            // Safe standard macOS defaults if no backup existed. The icon size and magnification
+            // go back too, but only when they are OrbDock's: otherwise they are the user's own.
+            return [.delete("autohide-delay"), .delete("autohide-time-modifier")]
+                + (live.isShrunkByOrbDock ? [.delete("tilesize"), .delete("magnification")] : [])
+                + [.write("autohide", "-bool", "false")]
+        }
+        var steps: [RestoreStep] = [
+            backup.hadAutohide ? .write("autohide", "-bool", backup.autohideValue ? "true" : "false") : .delete("autohide"),
+            backup.hadDelay ? .write("autohide-delay", "-float", "\(backup.delayValue)") : .delete("autohide-delay"),
+            backup.hadModifier
+                ? .write("autohide-time-modifier", "-float", "\(backup.modifierValue)")
+                : .delete("autohide-time-modifier"),
+        ]
+        if let tileSize = backup.tileSize {
+            steps.append(tileSize.isSet ? .write("tilesize", "-float", "\(tileSize.value)") : .delete("tilesize"))
+        }
+        if let magnification = backup.magnification {
+            steps.append(magnification.isSet
+                ? .write("magnification", "-bool", magnification.value ? "true" : "false")
+                : .delete("magnification"))
+        }
+        return steps
+    }
+
     private func restoreOriginalDock() -> String? {
         var failed = false
-        if let data = UserDefaults.standard.data(forKey: backupKey),
-           let backup = try? JSONDecoder().decode(DockBackup.self, from: data) {
-            if backup.hadAutohide {
-                failed = failed || runCommand("/usr/bin/defaults", ["write", "com.apple.dock", "autohide", "-bool", backup.autohideValue ? "true" : "false"]) != 0
-            } else {
-                _ = runCommand("/usr/bin/defaults", ["delete", "com.apple.dock", "autohide"])
-            }
-
-            if backup.hadDelay {
-                failed = failed || runCommand("/usr/bin/defaults", ["write", "com.apple.dock", "autohide-delay", "-float", "\(backup.delayValue)"]) != 0
-            } else {
-                _ = runCommand("/usr/bin/defaults", ["delete", "com.apple.dock", "autohide-delay"])
-            }
-
-            if backup.hadModifier {
-                failed = failed || runCommand("/usr/bin/defaults", ["write", "com.apple.dock", "autohide-time-modifier", "-float", "\(backup.modifierValue)"]) != 0
-            } else {
-                _ = runCommand("/usr/bin/defaults", ["delete", "com.apple.dock", "autohide-time-modifier"])
-            }
-
-            if let tileSize = backup.tileSize {
-                if tileSize.isSet {
-                    failed = failed || runCommand("/usr/bin/defaults", ["write", "com.apple.dock", "tilesize", "-float", "\(tileSize.value)"]) != 0
-                } else {
-                    _ = runCommand("/usr/bin/defaults", ["delete", "com.apple.dock", "tilesize"])
-                }
-            }
-
-            if let magnification = backup.magnification {
-                if magnification.isSet {
-                    failed = failed || runCommand("/usr/bin/defaults", ["write", "com.apple.dock", "magnification", "-bool", magnification.value ? "true" : "false"]) != 0
-                } else {
-                    _ = runCommand("/usr/bin/defaults", ["delete", "com.apple.dock", "magnification"])
-                }
-            }
-
-            UserDefaults.standard.removeObject(forKey: backupKey)
-        } else {
-            // Safe standard macOS defaults if no backup existed
-            _ = runCommand("/usr/bin/defaults", ["delete", "com.apple.dock", "autohide-delay"])
-            _ = runCommand("/usr/bin/defaults", ["delete", "com.apple.dock", "autohide-time-modifier"])
-            failed = failed || runCommand("/usr/bin/defaults", ["write", "com.apple.dock", "autohide", "-bool", "false"]) != 0
+        for step in Self.restoreSteps(from: storedBackup, live: .read()) {
+            let status = runCommand("/usr/bin/defaults", step.arguments)
+            if step.mustSucceed, status != 0 { failed = true }
         }
+        UserDefaults.standard.removeObject(forKey: backupKey)
 
         if runCommand("/usr/bin/killall", ["Dock"]) != 0 {
             failed = true
         }
-        return failed ? "恢复原生 Dock 时部分命令执行失败，可在终端运行 defaults delete com.apple.dock autohide-delay && killall Dock。" : nil
+        return failed ? "恢复原生 Dock 时部分命令执行失败，可在终端运行 \(Self.manualRecoveryCommand)" : nil
     }
+
+    /// Undoes everything OrbDock changes, by hand. The README lists the same command.
+    static let manualRecoveryCommand = [
+        "defaults delete com.apple.dock autohide-delay",
+        "defaults delete com.apple.dock autohide-time-modifier",
+        "defaults delete com.apple.dock tilesize",
+        "defaults delete com.apple.dock magnification",
+        "defaults write com.apple.dock autohide -bool false",
+        "killall Dock",
+    ].joined(separator: "; ")
 
     @discardableResult
     private func runCommand(_ launchPath: String, _ arguments: [String]) -> Int32 {
