@@ -93,49 +93,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func setupMenuBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
-            button.image = makeCustomMenuBarIcon()
+            button.image = MenuBarIcon.makeImage()
             button.toolTip = "OrbDock"
         }
 
         let menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
-    }
-
-    /// Custom Retina vector template icon matching the Orbit app icon: open ring + orb at 1:30.
-    private func makeCustomMenuBarIcon() -> NSImage {
-        let size = NSSize(width: 18, height: 18)
-        let image = NSImage(size: size, flipped: false) { rect in
-            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
-            ctx.setAllowsAntialiasing(true)
-            ctx.setShouldAntialias(true)
-
-            let center = CGPoint(x: rect.midX, y: rect.midY)
-            let ringRadius: CGFloat = 5.8
-            let orbAngle: CGFloat = .pi * 0.25
-            let gapHalfAngle: CGFloat = 0.72
-
-            ctx.setStrokeColor(NSColor.black.cgColor)
-            ctx.setLineWidth(2.15)
-            ctx.setLineCap(.round)
-            ctx.addArc(
-                center: center,
-                radius: ringRadius,
-                startAngle: orbAngle + gapHalfAngle,
-                endAngle: orbAngle - gapHalfAngle + .pi * 2,
-                clockwise: false
-            )
-            ctx.strokePath()
-
-            ctx.setFillColor(NSColor.black.cgColor)
-            let orbX = center.x + cos(orbAngle) * ringRadius
-            let orbY = center.y + sin(orbAngle) * ringRadius
-            let orbR: CGFloat = 2.15
-            ctx.fillEllipse(in: CGRect(x: orbX - orbR, y: orbY - orbR, width: orbR * 2, height: orbR * 2))
-            return true
-        }
-        image.isTemplate = true
-        return image
     }
 
     func openPreferencesWindow(tab: PreferencesTab? = nil) {

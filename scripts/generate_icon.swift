@@ -1,25 +1,27 @@
 #!/usr/bin/env swift
 //
-//  generate_icon.swift — OrbDock "Edge Light" app icon
+//  generate_icon.swift — OrbDock "Mooring" app icon
 //
 //  Concept
 //  -------
-//  A night-indigo squircle. Along its lower edge rests one slim pane of liquid
-//  glass — the Dock — holding three orbs of cold light. The middle orb is the
-//  app in use and glows brightest; the light it gives off washes up the
-//  squircle like a screen lit from its edge. Nothing else.
+//  泊 is both "to moor" and "lake". One orb settles into one pane of Dock glass
+//  on a glacier-pale ground. The ground and the glass are colourless; all the
+//  colour is the orb's, cobalt sinking to mint, and it dissolves where the glass
+//  covers it. The orb's equator stays clear of the pane, which keeps it reading
+//  as a sphere in glass instead of a hat.
 //
 //  Technique
 //  ---------
 //  Every pixel is shaded from signed-distance fields:
-//  - Indigo squircle with a cool edge-light wash rising from the Dock
-//  - Glass pane: refracted backdrop, bevel-normal Fresnel rim, top specular
-//    hairline, soft contact shadow
-//  - Light orbs: pearl core, cyan body, additive bloom over glass and backdrop
+//  - Pale squircle, tinted soft shadows, light transmitted under the pane
+//  - Orb: vertical gradient plus a broad overhead veil, no hotspot
+//  - Glass pane: the orb seen through it is diffused analytically (its edge is
+//    widened, not blurred), bevel refraction, lit hairline rims
 //  - Per-size supersampling plus optical-size tuning so 16–32 px stay crisp
 //
-//  The layered Icon Composer source for macOS 26+ lives in Resources/AppIcon.icon
-//  and uses the same geometry and palette.
+//  This renders the .icns for macOS 14/15. The layered Icon Composer source for
+//  macOS 26+ lives in Resources/AppIcon.icon with the same geometry and palette,
+//  plus dark and tinted appearances.
 //
 //  Usage:  generate_icon <output.iconset> [preview.png]
 //
@@ -42,10 +44,6 @@ typealias Vec3 = SIMD3<Double>
 @inline(__always) func hex(_ v: UInt32) -> Vec3 {
     Vec3(Double((v >> 16) & 0xFF), Double((v >> 8) & 0xFF), Double(v & 0xFF)) / 255
 }
-/// Soft shoulder so highlights roll off instead of clipping.
-@inline(__always) func shoulder(_ v: Double) -> Double {
-    v <= 0.88 ? max(v, 0) : 0.88 + 0.12 * (1 - exp(-(v - 0.88) / 0.12))
-}
 /// Deterministic per-pixel hash for gradient dithering.
 @inline(__always) func hash01(_ x: Int, _ y: Int) -> Double {
     var h = UInt32(truncatingIfNeeded: x &* 374_761_393 &+ y &* 668_265_263)
@@ -57,47 +55,46 @@ typealias Vec3 = SIMD3<Double>
 // MARK: - Palette
 
 enum Palette {
-    static let skyTop = hex(0x090C22)       // ink indigo
-    static let skyMid = hex(0x10173F)
-    static let skyLow = hex(0x0B1033)
-    static let washBlue = hex(0x2C4FD8)     // broad edge-light wash, restrained
-    static let washCyan = hex(0x46D2FF)     // tight glow right above the Dock
+    static let groundTop = hex(0xEFF4FA)
+    static let groundBottom = hex(0xB9CBE2)
 
-    static let glassTint = hex(0xBFD8FF)
-    static let glassRim = hex(0xEAF4FF)
-    static let shadow = hex(0x03051A)
+    static let orbStops: [(Double, Vec3)] = [
+        (0.00, hex(0x1743D0)), (0.48, hex(0x1F84F2)), (0.76, hex(0x2FC3EC)), (1.00, hex(0x7DF2D2))
+    ]
+    static let transmitted = hex(0x3CC6F0)  // orb light that passes through the pane
 
-    static let orbCore = hex(0xF4FEFF)
-    static let orbBody = hex(0x7FE6FF)
-    static let orbBloom = hex(0x1E9BFF)
-    static let orbIdle = hex(0x6FA8FF)
+    static let white = Vec3(repeating: 1)
+    static let orbShadow = hex(0x2A5FC4)
+    static let paneShadow = hex(0x3D5B86)
+    static let rimShade = hex(0x6D86AC)     // unlit side of the glass rim
+    static let dropShadow = hex(0x0B1A33)
 }
 
 // MARK: - Geometry (1024 × 1024 canvas, origin at centre, y up)
 
 struct Geometry {
-    let body = 412.0              // half of the 824 px macOS icon body
-    let exponent = 5.0            // superellipse ≈ continuous-corner squircle
-    let barCenterY: Double
-    let barHalfW: Double
-    let barHalfH: Double
-    let barRadius: Double
+    /// Half of the 824 px macOS icon body.
+    let body = 412.0
+    /// Superellipse ≈ continuous-corner squircle.
+    let exponent = 5.0
+    /// The .icon source fills its 1024 canvas; here the same drawing sits inside `body`.
+    static let scale = 824.0 / 1024.0
+
     let orbY: Double
-    let orbSpacing: Double
     let orbRadius: Double
-    let idleOrbRadius: Double
-    let tiny: Double              // 0 … 1 optical-size factor for small renders
+    let paneY: Double
+    let paneHalfW: Double
+    let paneHalfH: Double
+    /// 0 … 1 optical-size factor for small renders.
+    let tiny: Double
 
     init(pixelSize: Int) {
         tiny = smoothstep(64, 16, Double(pixelSize))
-        barHalfW = 296 + 14 * tiny
-        barHalfH = 62 + 26 * tiny
-        barRadius = barHalfH * 0.94
-        barCenterY = -206 + 10 * tiny
-        orbY = barCenterY
-        orbSpacing = 156 - 4 * tiny
-        orbRadius = 30 + 22 * tiny
-        idleOrbRadius = 20 + 18 * tiny
+        orbRadius = (224 + 26 * tiny) * Self.scale
+        orbY = (13 + 14 * tiny) * Self.scale
+        paneHalfW = (368 + 14 * tiny) * Self.scale
+        paneHalfH = (87 + 13 * tiny) * Self.scale
+        paneY = (-150 - 12 * tiny) * Self.scale
     }
 }
 
@@ -106,6 +103,8 @@ struct Geometry {
 struct Renderer {
     let g: Geometry
     let aa: Double
+    /// Canvas units per output pixel.
+    let unit: Double
 
     func squircleSD(_ x: Double, _ y: Double) -> Double {
         let n = g.exponent
@@ -117,162 +116,93 @@ struct Renderer {
         return (len - g.body) / max(grad, 1e-6)
     }
 
-    func barSD(_ x: Double, _ y: Double) -> Double {
-        let qx = abs(x) - g.barHalfW + g.barRadius
-        let qy = abs(y - g.barCenterY) - g.barHalfH + g.barRadius
-        return hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - g.barRadius
+    func orbSD(_ x: Double, _ y: Double) -> Double { hypot(x, y - g.orbY) - g.orbRadius }
+
+    func paneSD(_ x: Double, _ y: Double) -> Double {
+        hypot(max(abs(x) - (g.paneHalfW - g.paneHalfH), 0), y - g.paneY) - g.paneHalfH
     }
 
-    /// Unit vector pointing outward from the bar's nearest edge.
-    func barOutward(_ x: Double, _ y: Double) -> (Double, Double) {
-        let e = 0.75
-        let dx = barSD(x + e, y) - barSD(x - e, y)
-        let dy = barSD(x, y + e) - barSD(x, y - e)
+    /// Unit vector pointing outward from the pane's nearest edge.
+    func paneOutward(_ x: Double, _ y: Double) -> (Double, Double) {
+        let straight = g.paneHalfW - g.paneHalfH
+        let dx = x - min(max(x, -straight), straight), dy = y - g.paneY
         let l = max(hypot(dx, dy), 1e-9)
         return (dx / l, dy / l)
     }
 
-    /// The indigo backdrop with the light that spills up from the Dock.
-    func backdrop(_ x: Double, _ y: Double) -> Vec3 {
-        let t = clamp01((g.body - y) / (2 * g.body))       // 0 top … 1 bottom
-        var c = t < 0.62
-            ? mix(Palette.skyTop, Palette.skyMid, smoothstep(0, 0.62, t))
-            : mix(Palette.skyMid, Palette.skyLow, smoothstep(0.62, 1, t))
-
-        // Broad blue wash, elliptical, anchored on the Dock and rising upward.
-        let wx = x / 560, wy = (y - g.barCenterY - 30) / 420
-        c = mix(c, Palette.washBlue, 0.26 * exp(-(wx * wx + wy * wy) * 1.7))
-
-        // Tight cyan glow hugging the top of the glass, strongest at the active orb.
-        let cx = x / 320, cy = (y - g.barCenterY - 60) / 140
-        c = mix(c, Palette.washCyan, 0.26 * exp(-(cx * cx + cy * cy) * 1.4))
-
-        // A soft column of light rising from the active orb, fading as it climbs.
-        let rise = max(0, y - g.barCenterY)
-        let colW = 120 + rise * 0.34
-        let col = exp(-pow(x / colW, 2)) * exp(-rise / 420) * smoothstep(0, 70, rise)
-        c = mix(c, Palette.washCyan, 0.16 * col)
-
-        // Gentle vignette into the upper corners keeps the top calm.
-        let vx = x / g.body, vy = (y - 120) / g.body
-        c *= 1 - 0.20 * smoothstep(0.55, 1.35, hypot(vx, vy))
-        return c
-    }
-
-    /// Additive light from the three orbs, used on backdrop and glass alike.
-    func orbBloom(_ x: Double, _ y: Double) -> Vec3 {
-        var light = Vec3(repeating: 0)
-        let dy = y - g.orbY
-        let d0 = hypot(x, dy)
-        light += Palette.orbBloom * (0.42 * exp(-pow(d0 / 78, 2)) + 0.16 * exp(-d0 / 110))
-        for side in [-1.0, 1.0] {
-            let d = hypot(x - side * g.orbSpacing, dy)
-            light += Palette.orbIdle * (0.10 * exp(-pow(d / 50, 2)))
+    func orbColor(_ x: Double, _ y: Double) -> Vec3 {
+        let t = clamp01((g.orbY + g.orbRadius - y) / (2 * g.orbRadius))
+        let stops = Palette.orbStops
+        var c = stops[stops.count - 1].1
+        for (lower, upper) in zip(stops, stops.dropFirst()) where t <= upper.0 {
+            c = mix(lower.1, upper.1, (t - lower.0) / (upper.0 - lower.0))
+            break
         }
-        return light
+        // Broad overhead veil: volume without a specular spot.
+        let d = hypot(x, y - g.orbY - g.orbRadius * 0.62) / (g.orbRadius * 1.25)
+        return mix(c, Palette.white, 0.16 * pow(1 - clamp01(d), 1.6))
     }
 
+    func ground(_ x: Double, _ y: Double) -> Vec3 {
+        mix(Palette.groundTop, Palette.groundBottom, clamp01((g.body - y) / (2 * g.body)))
+    }
+
+    /// Ground with the shadows and light the orb and the pane throw on it.
+    func litGround(_ x: Double, _ y: Double) -> Vec3 {
+        var c = ground(x, y)
+        c = mix(c, Palette.orbShadow, 0.22 * (1 - smoothstep(-26, 40, orbSD(x, y + 10))))
+        c = mix(c, Palette.paneShadow, 0.20 * (1 - smoothstep(-26, 38, paneSD(x, y + 13))))
+        let ux = x / 210, uy = (y - (g.paneY - g.paneHalfH)) / 58
+        return mix(c, Palette.transmitted, 0.20 * exp(-(ux * ux + uy * uy) * 2.2))
+    }
+
+    /// What the pane shows: the ground and the orb, diffused.
     func shadeGlass(_ x: Double, _ y: Double, _ sd: Double) -> Vec3 {
-        // Bevel profile: a quarter-round lip of width `bevel` inside the edge.
-        let bevel = 30.0
-        let inset = clamp01(-sd / bevel)
-        let slope = 1 - inset
-        let (ox, oy) = barOutward(x, y)
-        let nx = ox * slope, ny = oy * slope
-        let nz = sqrt(max(0, 1 - slope * slope))
+        let (ox, oy) = paneOutward(x, y)
+        let slope = 1 - clamp01(-sd / 22)
+        let bend = 16 * slope * slope
+        let sx = x - ox * bend, sy = y - oy * bend
 
-        // Refraction: the lip bends the backdrop inward.
-        let k = 34.0 * slope
-        var c = backdrop(x - nx * k, y - ny * k)
+        // Diffusion softens as the optical size shrinks, or the orb would lose its edge at 16 px.
+        let spread = 34 - 16 * g.tiny
+        let presence = 1 - smoothstep(-spread, spread, orbSD(sx, sy))
+        var c = mix(ground(sx, sy), orbColor(sx, sy), presence)
 
-        // Clear body: barely lift the backdrop so the light shows through.
-        c = mix(c, Palette.glassTint, 0.035 + 0.02 * nz)
-        c += Vec3(0.006, 0.012, 0.030)
-        // Thicker glass toward the bottom reads slightly deeper.
-        let depth = clamp01((g.barCenterY - y) / g.barHalfH)
-        c *= 1 - 0.10 * depth * nz
+        let depth = clamp01((g.paneY + g.paneHalfH - y) / (2 * g.paneHalfH))
+        c = mix(c, Palette.white, 0.38 - 0.18 * depth)
 
-        // Fresnel: edges reflect more, mostly the sky above.
-        let sky = smoothstep(-0.6, 0.9, ny - 0.15 * nx)
-        let fres = pow(slope, 2.6)
-        c = mix(c, mix(Palette.skyLow * 1.2, Palette.glassRim, sky), fres * 0.62)
-
-        // Specular hairline along the top lip, fainter return along the bottom.
-        let rimLine = exp(-pow((sd + 2.2) / 2.0, 2))
-        let topFacing = smoothstep(-0.1, 0.9, oy)
-        let bottomFacing = smoothstep(-0.1, 0.9, -oy)
-        let centered = exp(-pow(x / (g.barHalfW * 0.85), 2))
-        c += Palette.glassRim * rimLine * (0.70 * topFacing * (0.35 + 0.65 * centered) + 0.10 * bottomFacing + 0.03)
-
-        // Inner soft sheen across the upper half of the pane.
-        let sheenY = (y - (g.barCenterY + g.barHalfH * 0.55)) / (g.barHalfH * 0.6)
-        c += Palette.glassRim * (0.045 * exp(-sheenY * sheenY) * nz)
-        return c
-    }
-
-    func shadeOrb(_ dx: Double, _ dy: Double, radius: Double, active: Bool) -> (Vec3, Double) {
-        let d = hypot(dx, dy)
-        let a = clamp01(0.5 - (d - radius) / aa)
-        if a <= 0 { return (Vec3(repeating: 0), 0) }
-        let s = clamp01(d / radius)
-        let nz = sqrt(max(0, 1 - s * s))
-        var c: Vec3
-        if active {
-            c = mix(Palette.orbBody, Palette.orbCore, smoothstep(0.15, 0.85, nz))
-            c = mix(c, Palette.orbBloom * 1.2, 0.45 * pow(s, 5))
-        } else {
-            c = mix(Palette.orbIdle * 0.62, Palette.orbIdle * 1.05, pow(nz, 1.5))
-        }
-        // Small glint up-left.
-        let gx = dx / radius + 0.32, gy = dy / radius - 0.36
-        c += Vec3(repeating: 1) * (active ? 0.30 : 0.18) * exp(-(gx * gx + gy * gy) / 0.06)
-        return (c, a)
+        // Rims: lit where they face up or down, shaded where they turn sideways.
+        let width = max(1.9, unit * 0.55)
+        let line = exp(-pow((sd + width) / width, 2))
+        let facing = abs(oy)
+        c = mix(c, Palette.rimShade, 0.50 * line * smoothstep(0.75, 0.1, facing) * (1 - 0.5 * g.tiny))
+        return mix(c, Palette.white, line * smoothstep(0.55, 1, facing) * (oy > 0 ? 0.80 : 0.92) * (1 - 0.55 * g.tiny))
     }
 
     /// Returns premultiplied RGBA.
     func shade(_ x: Double, _ y: Double) -> SIMD4<Double> {
         let sd = squircleSD(x, y)
         let bodyA = clamp01(0.5 - sd / aa)
-        let dropA = 0.20 * (1 - smoothstep(-12, 26, squircleSD(x, y + 12)))
-            + 0.10 * (1 - smoothstep(-20, 60, squircleSD(x, y + 22)))
-        if bodyA <= 0 {
-            let sc = Palette.shadow
-            return SIMD4(sc.x * dropA, sc.y * dropA, sc.z * dropA, dropA)
-        }
+        let dropA = 0.16 * (1 - smoothstep(-12, 24, squircleSD(x, y + 10)))
+            + 0.08 * (1 - smoothstep(-20, 56, squircleSD(x, y + 20)))
+        let drop = Palette.dropShadow
+        if bodyA <= 0 { return SIMD4(drop.x * dropA, drop.y * dropA, drop.z * dropA, dropA) }
 
-        var c = backdrop(x, y)
+        var c = litGround(x, y)
+        c = mix(c, orbColor(x, y), clamp01(0.5 - orbSD(x, y) / aa))
+        let pane = paneSD(x, y)
+        let paneA = clamp01(0.5 - pane / aa)
+        if paneA > 0 { c = mix(c, shadeGlass(x, y, pane), paneA) }
 
-        // Contact shadow under the glass pane.
-        let shadowSD = barSD(x, y + 18)
-        c = mix(c, Palette.shadow, 0.40 * (1 - smoothstep(-24, 46, shadowSD)))
-
-        // Glass pane.
-        let bsd = barSD(x, y)
-        let barA = clamp01(0.5 - bsd / aa)
-        if barA > 0 { c = mix(c, shadeGlass(x, y, bsd), barA) }
-
-        // Orb light spills over glass and backdrop.
-        c += orbBloom(x, y)
-
-        // Orbs.
-        let (ac, aA) = shadeOrb(x, y - g.orbY, radius: g.orbRadius, active: true)
-        c = mix(c, ac, aA)
-        for side in [-1.0, 1.0] {
-            let (ic, iA) = shadeOrb(x - side * g.orbSpacing, y - g.orbY, radius: g.idleOrbRadius, active: false)
-            c = mix(c, ic, iA)
-        }
-
-        // Squircle edge: faint lit rim on top, darker hairline all round.
+        // Body edge: a lit inner rim, strongest at the top.
         let inside = max(0, -sd)
-        let top = 0.5 + 0.5 * (y / g.body)
-        let rim = exp(-pow((inside - max(2.4, aa * 1.2)) / max(2.0, aa), 2))
-        c += Vec3(0.55, 0.68, 1.0) * rim * (0.05 + 0.20 * top * top) * (1 - 0.4 * g.tiny)
-        c = mix(c, Palette.shadow, exp(-inside / max(1.6, aa)) * 0.45)
+        let rimWidth = max(2.2, unit * 0.6)
+        let rim = exp(-pow((inside - rimWidth) / rimWidth, 2))
+        c = mix(c, Palette.white, rim * (0.45 + 0.40 * clamp01(y / g.body)) * (1 - 0.7 * g.tiny))
 
-        c = Vec3(shoulder(c.x), shoulder(c.y), shoulder(c.z))
-        let a = bodyA + dropA * (1 - bodyA)
-        let sc = Palette.shadow * dropA * (1 - bodyA)
-        return SIMD4(c.x * bodyA + sc.x, c.y * bodyA + sc.y, c.z * bodyA + sc.z, a)
+        c = Vec3(clamp01(c.x), clamp01(c.y), clamp01(c.z))
+        let behind = dropA * (1 - bodyA)
+        return SIMD4(c.x * bodyA + drop.x * behind, c.y * bodyA + drop.y * behind, c.z * bodyA + drop.z * behind, bodyA + behind)
     }
 }
 
@@ -282,7 +212,7 @@ func renderIcon(px size: Int) -> CGImage {
     let g = Geometry(pixelSize: size)
     let unit = 1024.0 / Double(size)
     let ss = size <= 64 ? 4 : (size <= 256 ? 3 : 2)
-    let renderer = Renderer(g: g, aa: unit / Double(ss))
+    let renderer = Renderer(g: g, aa: unit / Double(ss), unit: unit)
     var buf = [UInt8](repeating: 0, count: size * size * 4)
     let inv = 1.0 / Double(ss * ss)
 
