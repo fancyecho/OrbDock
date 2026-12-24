@@ -60,6 +60,27 @@ final class StackPanelTests: XCTestCase {
         }
     }
 
+    func testResizingThePanelsWindowMovesNothingInIt() {
+        for edge in DockEdge.allCases {
+            var window = CGRect(x: 400, y: 300, width: 520, height: 270)
+            let content = NSView()
+            let sheet = DockPopoverSheet(content: content, contentSize: CGSize(width: 1470, height: 956), edge: edge)
+            sheet.setFrameSize(window.size)
+            let onScreen = content.frame.offsetBy(dx: window.minX, dy: window.minY)
+            // Taller, then shorter, as the window would be: away from the Dock, or both ways beside it.
+            for growth in [100, -140] as [CGFloat] {
+                window = edge == .bottom
+                    ? CGRect(x: window.minX, y: window.minY, width: window.width, height: window.height + growth)
+                    : window.insetBy(dx: 0, dy: -growth / 2)
+                sheet.setFrameSize(window.size)
+                let now = content.frame.offsetBy(dx: window.minX, dy: window.minY)
+                XCTAssertEqual(now.minX, onScreen.minX, accuracy: 0.5, "\(edge)")
+                XCTAssertEqual(now.minY, onScreen.minY, accuracy: 0.5, "\(edge)")
+                XCTAssertEqual(now.size, onScreen.size)
+            }
+        }
+    }
+
     func testAPanelStaysOnScreenBesideATileInTheCorner() {
         let margin = DockPopoverController.shadowMargin
         let visible = CGRect(x: 0, y: 0, width: 1470, height: 920)

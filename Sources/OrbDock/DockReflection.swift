@@ -12,6 +12,8 @@ struct DockReflectionConfig: Equatable {
     /// The tile's current magnification; the reflection is shortened to match, so a magnified
     /// icon's reflection still ends at the edge of the glass.
     var scale: CGFloat
+    /// 0…1: a tile lifted off the glass has no reflection.
+    var strength: Double = 1
 
     static let off = DockReflectionConfig(style: .off, edge: .bottom, band: 0, scale: 1)
 
@@ -145,7 +147,7 @@ private struct DockReflectionModifier: ViewModifier {
             .clipped()
             .blur(radius: 0.45)
             .mask(fade(geometry: geometry))
-            .opacity(style == .lake ? 0.55 : 0.5)
+            .opacity((style == .lake ? 0.55 : 0.5) * config.strength)
     }
 
     private func fade(geometry: ReflectionGeometry) -> LinearGradient {

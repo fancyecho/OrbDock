@@ -199,6 +199,23 @@ enum DockMenus {
 
     // MARK: Helpers
 
+    /// The size a menu opens at. `NSMenu.size` also makes room for alternates ("强制退出"), hidden or
+    /// not, though they only ever stand in for another row; so this measures one without them.
+    static func shownSize(of menu: NSMenu) -> CGSize {
+        let shown = NSMenu()
+        for item in menu.items where !item.isAlternate {
+            guard !item.isSeparatorItem else {
+                shown.addItem(.separator())
+                continue
+            }
+            let row = NSMenuItem(title: item.title, action: nil, keyEquivalent: "")
+            row.state = item.state
+            row.submenu = item.hasSubmenu ? NSMenu() : nil
+            shown.addItem(row)
+        }
+        return shown.size
+    }
+
     /// "退出", with "强制退出" revealed while ⌥ is held — like the native Dock.
     private static func addQuitItems(to menu: NSMenu, for item: DockItem, apps: AppManager) {
         let quit = ClosureMenuItem(title: "退出") { apps.quitApp(item, force: false) }

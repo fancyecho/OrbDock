@@ -7,6 +7,11 @@ import UniformTypeIdentifiers
 
 final class PopoverPresentation: ObservableObject {
     @Published var isPresented = false
+    @Published var contentSize: CGSize
+
+    init(contentSize: CGSize) {
+        self.contentSize = contentSize
+    }
 }
 
 /// Where a stack's panel sits: a fixed gap from the Dock, centred on its tile, kept on screen.
@@ -42,6 +47,40 @@ enum DockPopoverPlacement {
     }
 }
 
+/// A panel window's content view: holds the panel at a size larger than it will ever need, against
+/// the Dock's side. The window is then only a frame around part of it: resizing the window moves
+/// nothing on screen, and the panel is free to animate.
+final class DockPopoverSheet: NSView {
+    private let content: NSView
+    private let edge: DockEdge
+
+    init(content: NSView, contentSize: CGSize, edge: DockEdge) {
+        self.content = content
+        self.edge = edge
+        super.init(frame: .zero)
+        content.setFrameSize(contentSize)
+        addSubview(content)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        let room = CGSize(width: newSize.width - content.frame.width, height: newSize.height - content.frame.height)
+        switch edge {
+        case .bottom: content.setFrameOrigin(CGPoint(x: room.width / 2, y: 0))
+        case .left: content.setFrameOrigin(CGPoint(x: 0, y: room.height / 2))
+        case .right: content.setFrameOrigin(CGPoint(x: room.width, y: room.height / 2))
+        }
+    }
+
+    // Placed by hand above: AppKit's own resizing can't handle content larger than its window.
+    override func resizeSubviews(withOldSize oldSize: NSSize) {}
+}
+
 /// A glass panel that grows out of a Dock tile (Downloads stack and future stacks).
 final class DockPopoverController {
     /// Clear space around the glass for its shadow, which the system deepens over text; any less
@@ -50,59 +89,45 @@ final class DockPopoverController {
 
     var onClose: (() -> Void)?
 
-    private var panel: DockPanel?
-    private let presentation = PopoverPresentation()
-    private var closeWorkItem: DispatchWorkItem?
-    /// Where the open panel hangs, so it can be placed again when its content changes size.
-    private var placement: (anchor: CGRect, edge: DockEdge, visible: CGRect)?
+    /// The panel that is up. One being closed is no longer it: it fades out on its own, even while
+    /// the next one is already growing.
+    private struct Open {
+        let panel: DockPanel
+        let presentation: PopoverPresentation
+        /// Where the panel hangs, so it can be placed again when its content changes size.
+        let anchor: CGRect
+        let edge: DockEdge
+        let visible: CGRect
+    }
 
-    var isShown: Bool { panel != nil && presentation.isPresented }
+    private var open: Open?
+    private var closeInWork: DispatchWorkItem?
+
+    var isShown: Bool { open != nil }
 
     func contains(_ screenPoint: CGPoint) -> Bool {
-        guard let panel, isShown else { return false }
+        guard let panel = open?.panel else { return false }
         return panel.frame.insetBy(dx: Self.shadowMargin - 4, dy: Self.shadowMargin - 4).contains(screenPoint)
     }
 
     func show<Content: View>(content: Content, size: CGSize, anchor: CGRect, edge: DockEdge, screen: NSScreen) {
-        closeWorkItem?.cancel()
-        closeWorkItem = nil
-        panel?.orderOut(nil)
+        fadeOut()
 
-        placement = (anchor, edge, screen.visibleFrame)
         let frame = windowFrame(for: size, anchor: anchor, edge: edge, visible: screen.visibleFrame)
-
-        let panel = DockPanel(
-            contentRect: frame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.isFloatingPanel = true
-        panel.level = .orbDockPopover
-        panel.backgroundColor = .clear
-        panel.isOpaque = false
-        panel.hasShadow = false
-        panel.hidesOnDeactivate = false
-        panel.animationBehavior = .none
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-
-        presentation.isPresented = false
-        // Held against the Dock's side of the window: if the content changes size before the window
-        // does, it still never drifts away from the Dock.
-        let root = PopoverContainer(presentation: presentation, anchor: edge.anchor) {
-            content
-        }
-        .padding(Self.shadowMargin)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: DockPopoverPlacement.dockSide(edge))
+        let panel = DockPanel(frame: frame, level: .orbDockPopover)
+        let presentation = PopoverPresentation(contentSize: size)
+        let root = PopoverContainer(presentation: presentation, edge: edge) { content }
 
         let hosting = FirstMouseHostingView(rootView: root)
         hosting.sizingOptions = []
-        panel.contentView = hosting
+        hosting.safeAreaRegions = []
+        panel.contentView = DockPopoverSheet(content: hosting, contentSize: screen.frame.size, edge: edge)
         panel.setFrame(frame, display: true)
         panel.orderFrontRegardless()
-        self.panel = panel
+        open = Open(panel: panel, presentation: presentation, anchor: anchor, edge: edge, visible: screen.visibleFrame)
 
-        DispatchQueue.main.async { [presentation] in
+        DispatchQueue.main.async { [weak self] in
+            guard self?.open?.panel === panel else { return }
             withAnimation(DockMotion.settle) {
                 presentation.isPresented = true
             }
@@ -110,11 +135,19 @@ final class DockPopoverController {
     }
 
     /// Refits the open panel to its content (a file was deleted, an app quit).
+    ///
+    /// The glass grows and shrinks inside the window (see `DockPopoverSheet`). So the window
+    /// makes room ahead of the glass, and only closes in once the glass is done shrinking.
     func resize(to size: CGSize) {
-        guard let panel, let placement else { return }
-        let frame = windowFrame(for: size, anchor: placement.anchor, edge: placement.edge, visible: placement.visible)
-        guard frame != panel.frame else { return }
-        panel.setFrame(frame, display: true)
+        guard let open else { return }
+        let frame = windowFrame(for: size, anchor: open.anchor, edge: open.edge, visible: open.visible)
+        closeInWork?.cancel()
+        guard size != open.presentation.contentSize else { return }
+        open.panel.setFrame(frame.union(open.panel.frame), display: true)
+        open.presentation.contentSize = size
+        let work = DispatchWorkItem { open.panel.setFrame(frame, display: true) }
+        closeInWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
     }
 
     private func windowFrame(for size: CGSize, anchor: CGRect, edge: DockEdge, visible: CGRect) -> CGRect {
@@ -122,32 +155,36 @@ final class DockPopoverController {
     }
 
     func close() {
-        guard let panel, presentation.isPresented else { return }
-        withAnimation(.easeIn(duration: 0.14)) {
-            presentation.isPresented = false
-        }
-        let work = DispatchWorkItem { [weak self] in
-            panel.orderOut(nil)
-            if self?.panel === panel {
-                self?.panel = nil
-            }
-        }
-        closeWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
+        guard isShown else { return }
+        fadeOut()
         onClose?()
+    }
+
+    private func fadeOut() {
+        guard let closing = open else { return }
+        open = nil
+        withAnimation(.easeIn(duration: 0.14)) {
+            closing.presentation.isPresented = false
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+            closing.panel.orderOut(nil)
+        }
     }
 }
 
 private struct PopoverContainer<Content: View>: View {
     @ObservedObject var presentation: PopoverPresentation
-    let anchor: UnitPoint
+    let edge: DockEdge
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         content()
-            .scaleEffect(presentation.isPresented ? 1 : 0.9, anchor: anchor)
+            .scaleEffect(presentation.isPresented ? 1 : 0.9, anchor: edge.anchor)
             .opacity(presentation.isPresented ? 1 : 0)
             .blur(radius: presentation.isPresented ? 0 : 6)
+            .padding(DockPopoverController.shadowMargin)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: DockPopoverPlacement.dockSide(edge))
+            .animation(DockMotion.settle, value: presentation.contentSize)
     }
 }
 
@@ -198,6 +235,8 @@ struct StackGrid<Item: Identifiable, Cell: View, Menu: View>: View {
             }
         }
         .frame(width: size.width, height: size.height, alignment: .topLeading)
+        // When one goes, the others close the gap instead of turning up in new places.
+        .animation(DockMotion.settle, value: items.map(\.id))
         .contentShape(Rectangle())
         .onContinuousHover { phase in
             let newID: Item.ID?

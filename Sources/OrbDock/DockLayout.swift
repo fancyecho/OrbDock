@@ -61,6 +61,8 @@ enum DockLayoutMetrics {
     static let dividerExtent: CGFloat = 15
     static let minimumIconSize: CGFloat = 16
     static let minimumLength: CGFloat = 72
+    /// How far past a line a dragged tile must go before the Dock changes its mind.
+    static let dragMargin: CGFloat = 5
 
     static func thickness(forIconSize iconSize: CGFloat) -> CGFloat {
         iconSize + crossPadding * 2 + indicatorBand
@@ -101,6 +103,9 @@ struct DockLayout: Equatable {
             ? CGSize(width: thickness, height: length)
             : CGSize(width: length, height: thickness)
     }
+
+    /// The line between pinned apps and running ones: the divider, or where it would be.
+    var pinnedDivider: CGFloat { pinnedSectionEnd + DockLayoutMetrics.dividerExtent / 2 }
 
     /// Extent of one app tile along the main axis.
     var tileExtent: CGFloat { iconSize + DockLayoutMetrics.tileGap }
@@ -206,20 +211,19 @@ struct DockLayout: Equatable {
         }
     }
 
-    /// Index at which a dragged item would land among the pinned apps, given its main-axis offset.
-    func pinnedInsertionIndex(forMainOffset offset: CGFloat, excluding excludedID: String?) -> Int {
-        slots
-            .filter { $0.section == .pinned && $0.kind.appID != excludedID }
-            .filter { $0.mainCenter(vertical: isVertical) < offset }
-            .count
-    }
-
-    /// The same for a folder stack among the stacks.
-    func folderInsertionIndex(forMainOffset offset: CGFloat, excluding excludedPath: String) -> Int {
-        slots
-            .filter { slot in slot.kind.folderPath.map { $0 != excludedPath } ?? false }
-            .filter { $0.mainCenter(vertical: isVertical) < offset }
-            .count
+    /// The place in a section (among the stacks, for files) closest to a main-axis offset. Ask a
+    /// layout that already holds the dragged tile, wherever in the section: the places are the same.
+    ///
+    /// The tile stays in its `current` place until it is clearly nearer to another, so a hand
+    /// resting between two of them doesn't make the neighbours jump back and forth.
+    func nearestPlace(to offset: CGFloat, in section: DockSection, keeping current: Int?) -> Int {
+        let places = slots
+            .filter { $0.section == section && $0.kind != .trash }
+            .map { abs($0.mainCenter(vertical: isVertical) - offset) }
+        guard let nearest = places.indices.min(by: { places[$0] < places[$1] }) else { return 0 }
+        guard let current, places.indices.contains(current) else { return nearest }
+        // Past the midpoint, one distance grows as the other shrinks: hence twice the margin.
+        return places[current] - places[nearest] > DockLayoutMetrics.dragMargin * 2 ? nearest : current
     }
 
     /// Whether a main-axis offset is over the middle of a tile rather than near its neighbours.

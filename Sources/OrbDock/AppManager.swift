@@ -9,12 +9,12 @@ struct PinnedAppRecord: Codable, Equatable {
 }
 
 /// Source of truth for every app the Dock shows: pinned apps, running apps (in launch order,
-/// like the native Dock), and background / menu-bar apps for the tray.
+/// like the native Dock, until rearranged), and background / menu-bar apps for the tray.
 final class AppManager: ObservableObject {
     static let shared = AppManager()
 
     @Published private(set) var pinnedItems: [DockItem] = []
-    /// Running regular apps that are not pinned, in the order they were launched.
+    /// Running regular apps that are not pinned, in the order they were launched or dragged into.
     @Published private(set) var runningOnlyItems: [DockItem] = []
     /// Running menu-bar / background apps (not pinned, not hidden by the user).
     @Published private(set) var trayItems: [DockItem] = []
@@ -640,6 +640,25 @@ final class AppManager: ObservableObject {
         pinnedRecords.removeAll { matchesRecord($0, item: item) }
         savePinnedRecords()
         refresh()
+    }
+
+    /// Puts a running app among the ones that are only on the Dock while they run, unpinning it if
+    /// need be. The order lasts as long as the apps do.
+    func moveToRunning(_ item: DockItem, at index: Int) {
+        var ids = runningOnlyItems.map(\.id).filter { $0 != item.id && !isSelf($0) }
+        ids.insert(item.id, at: min(max(index, 0), ids.count))
+        if appearanceOrder[item.id] == nil {
+            appearanceOrder[item.id] = nextAppearanceIndex
+            nextAppearanceIndex += 1
+        }
+        appearanceOrder.merge(Self.arranging(ids, in: appearanceOrder)) { $1 }
+        item.isPinned ? unpin(item) : refresh()
+    }
+
+    /// Hands the positions these apps hold among all others out again, in the order given.
+    static func arranging(_ ids: [String], in order: [String: Int]) -> [String: Int] {
+        let known = ids.filter { order[$0] != nil }
+        return Dictionary(uniqueKeysWithValues: zip(known, known.compactMap { order[$0] }.sorted()))
     }
 
     /// Moves a pinned item to a position among the visible pinned items, keeping any

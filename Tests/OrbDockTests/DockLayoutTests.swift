@@ -156,22 +156,49 @@ final class DockLayoutTests: XCTestCase {
         XCTAssertFalse(DockSlotKind.app("x").isStack)
     }
 
-    func testPinnedInsertionIndex() {
+    func testADraggedTileTakesTheNearestPlace() {
         let layout = DockLayout.make(input())
-        let pinned = layout.slots.filter { $0.section == .pinned }
-        XCTAssertEqual(layout.pinnedInsertionIndex(forMainOffset: 0, excluding: nil), 0)
-        XCTAssertEqual(layout.pinnedInsertionIndex(forMainOffset: pinned[1].iconCenter.x + 1, excluding: nil), 2)
-        XCTAssertEqual(layout.pinnedInsertionIndex(forMainOffset: layout.length, excluding: nil), 3)
-        // Dragging "finder" past "safari" lands it after safari.
-        XCTAssertEqual(layout.pinnedInsertionIndex(forMainOffset: pinned[1].iconCenter.x + 1, excluding: "finder"), 1)
+        let places = layout.slots.filter { $0.section == .pinned }.map(\.iconCenter.x)
+        for (index, place) in places.enumerated() {
+            XCTAssertEqual(layout.nearestPlace(to: place, in: .pinned, keeping: nil), index)
+            // Aimed at its middle, a place is as far as can be from changing.
+            XCTAssertEqual(layout.nearestPlace(to: place - 12, in: .pinned, keeping: index), index)
+            XCTAssertEqual(layout.nearestPlace(to: place + 12, in: .pinned, keeping: index), index)
+        }
+        XCTAssertEqual(layout.nearestPlace(to: -200, in: .pinned, keeping: 1), 0)
+        XCTAssertEqual(layout.nearestPlace(to: layout.length, in: .pinned, keeping: 0), 2, "never past its section")
+        XCTAssertEqual(DockLayout.make(input(pinned: [])).nearestPlace(to: 50, in: .pinned, keeping: nil), 0)
     }
 
-    func testFolderInsertionIndexCountsOnlyTheOtherStacks() {
+    func testAHandRestingBetweenTwoPlacesKeepsTheOneItHas() {
+        let layout = DockLayout.make(input())
+        let places = layout.slots.filter { $0.section == .pinned }.map(\.iconCenter.x)
+        let middle = (places[0] + places[1]) / 2
+        let margin = DockLayoutMetrics.dragMargin
+        for tremor in stride(from: -margin, through: margin, by: 0.5) {
+            XCTAssertEqual(layout.nearestPlace(to: middle + tremor, in: .pinned, keeping: 0), 0)
+            XCTAssertEqual(layout.nearestPlace(to: middle + tremor, in: .pinned, keeping: 1), 1)
+        }
+        XCTAssertEqual(layout.nearestPlace(to: middle + margin + 1, in: .pinned, keeping: 0), 1)
+        XCTAssertEqual(layout.nearestPlace(to: middle - margin - 1, in: .pinned, keeping: 1), 0)
+    }
+
+    func testTheDividerMovesOverAsATileCrossesIt() {
+        // "notes" carried from the end of the pinned apps to the start of the running ones.
+        let before = DockLayout.make(input())
+        let after = DockLayout.make(input(pinned: ["finder", "safari"], running: ["notes", "xcode", "music"]))
+        XCTAssertEqual(before.pinnedDivider, before.dividerOffsets[0], accuracy: 0.001)
+        XCTAssertEqual(before.length, after.length, accuracy: 0.001)
+        // Stepping over it leaves the tile well inside the other side, not on the line again.
+        XCTAssertGreaterThan(before.pinnedDivider - after.pinnedDivider, 40)
+    }
+
+    func testStacksOnlyTradePlacesWithStacks() {
         let layout = DockLayout.make(input(folders: ["/a", "/b", "/c"]))
-        let centers = layout.slots.filter { $0.kind.folderPath != nil }.map(\.iconCenter.x)
-        XCTAssertEqual(layout.folderInsertionIndex(forMainOffset: 0, excluding: "/a"), 0)
-        XCTAssertEqual(layout.folderInsertionIndex(forMainOffset: centers[1] + 1, excluding: "/a"), 1)
-        XCTAssertEqual(layout.folderInsertionIndex(forMainOffset: layout.length, excluding: "/a"), 2, "never past the Trash")
+        let places = layout.slots.filter { $0.kind.folderPath != nil }.map(\.iconCenter.x)
+        XCTAssertEqual(layout.nearestPlace(to: 0, in: .files, keeping: nil), 0)
+        XCTAssertEqual(layout.nearestPlace(to: places[1], in: .files, keeping: 0), 1)
+        XCTAssertEqual(layout.nearestPlace(to: layout.length, in: .files, keeping: 0), 2, "never past the Trash")
     }
 
     func testOnlyTheMiddleOfATileCountsAsHoldingSomethingOverIt() {

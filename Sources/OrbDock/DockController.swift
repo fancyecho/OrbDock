@@ -16,6 +16,19 @@ final class DockPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
+    /// A clear sheet that floats over every Space and keeps out of window management.
+    convenience init(frame: NSRect, level: NSWindow.Level) {
+        self.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        isFloatingPanel = true
+        self.level = level
+        backgroundColor = .clear
+        isOpaque = false
+        hasShadow = false
+        hidesOnDeactivate = false
+        animationBehavior = .none
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+    }
+
     /// Liquid Glass dims itself in windows that aren't active: it loses its bright rim and outer
     /// refraction, and gains a blur and a milky veil. These panels never become key, so without
     /// this they would always wear that lesser glass. Like the native Dock, they are never
@@ -33,6 +46,12 @@ final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
+/// Where a dragged tile would go: a section of the Dock, and a position in it.
+struct DockPlace: Equatable {
+    let section: DockSection
+    let index: Int
+}
+
 /// An in-flight drag that reshapes the Dock (reordering, pinning, removing).
 struct DockDragState: Equatable {
     enum Source: Equatable {
@@ -45,20 +64,43 @@ struct DockDragState: Equatable {
     }
 
     let source: Source
-    /// Pointer position in panel (SwiftUI) coordinates, for the floating icon.
-    var panelPoint: CGPoint
-    var targetPinnedIndex: Int?
-    var targetFolderIndex: Int?
-    var isRemoving: Bool
+    /// Nil while the tile is on its way out.
+    var place: DockPlace?
+    /// Since when the tile has been well clear of the bar.
+    var outSince: TimeInterval?
 
-    var draggedItemID: String? {
-        if case .dockItem(let id, _) = source { return id }
-        return nil
+    /// Whether letting go would take the tile off the Dock.
+    var isRemoving: Bool { outSince != nil && !staysWhileRunning }
+
+    /// An app that is only here because it is running: carried out, it has nowhere to go but home.
+    private var staysWhileRunning: Bool {
+        if case .dockItem(_, wasPinned: false) = source { return true }
+        return false
     }
 
-    var draggedFolderPath: String? {
-        if case .dockFolder(let path) = source { return path }
-        return nil
+    /// The Dock's own tile being dragged, which is in the hand rather than in its place.
+    var draggedKind: DockSlotKind? {
+        switch source {
+        case .dockItem(let id, _): return .app(id)
+        case .dockFolder(let path): return .folder(path)
+        case .externalApplication, .externalFolder: return nil
+        }
+    }
+
+    /// Long enough to read "移除". A tile flicked out and let go sooner comes back: nothing leaves
+    /// the Dock without having said so.
+    static let removalNotice: TimeInterval = 0.15
+
+    /// Tracks how far beyond the bar the tile is. Coming back takes a little more than leaving did,
+    /// so a hand resting on the line doesn't flicker between the two.
+    mutating func setInteriorDistance(_ distance: CGFloat, at now: TimeInterval) {
+        let limit = DockPanelMetrics.removeDistance - (outSince != nil ? DockLayoutMetrics.dragMargin * 2 : 0)
+        outSince = distance > limit ? outSince ?? now : nil
+    }
+
+    func removesTile(at now: TimeInterval) -> Bool {
+        guard isRemoving, let outSince else { return false }
+        return now - outSince >= Self.removalNotice
     }
 }
 
@@ -116,6 +158,7 @@ final class DockController: ObservableObject {
     let previews: WindowPreviewService
     let badges: DockBadgeService
     let attention: DockAttentionService
+    let held = HeldTile()
     var onOpenPreferences: ((PreferencesTab?) -> Void)?
     var onClosePreferences: (() -> Void)?
 
@@ -123,6 +166,12 @@ final class DockController: ObservableObject {
     private var hostingView: FirstMouseHostingView<DockRootView>!
     private let tracker = PointerTracker()
     private let popover = DockPopoverController()
+    private lazy var heldPanel = HeldTilePanel(content: HeldTileView(
+        held: held, settings: settings, appManager: appManager, badges: badges, files: files
+    ))
+    /// The dragged tile was let go and is on its way to its place, or out of sight. The drag ends
+    /// when it gets there.
+    private var dragEnding: DispatchWorkItem?
     private let engine: DockVisibilityEngine
     private var pushDetector: EdgePushDetector
     private var hideTimer: Timer?
@@ -136,6 +185,8 @@ final class DockController: ObservableObject {
     private var currentScreenID: CGDirectDisplayID?
     private var holdReasons = Set<HoldReason>()
     private var pressOrigin: CGPoint?
+    /// The tile the mouse went down on, which stays the one being pressed wherever the pointer goes.
+    private var pressTarget: DockSlotKind?
     private var cancellables = Set<AnyCancellable>()
     private var screenObserver: NSObjectProtocol?
     private var stripWindows: [AppWindowInfo] = []
@@ -221,21 +272,8 @@ final class DockController: ObservableObject {
     // MARK: - Panel
 
     private func setupPanel() {
-        panel = DockPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 200, height: 100),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.isFloatingPanel = true
-        panel.level = .orbDock
-        panel.backgroundColor = .clear
-        panel.isOpaque = false
-        panel.hasShadow = false
-        panel.hidesOnDeactivate = false
+        panel = DockPanel(frame: NSRect(x: 0, y: 0, width: 200, height: 100), level: .orbDock)
         panel.ignoresMouseEvents = true
-        panel.animationBehavior = .none
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
 
         hostingView = FirstMouseHostingView(rootView: DockRootView(controller: self))
         hostingView.sizingOptions = []
@@ -336,19 +374,12 @@ final class DockController: ObservableObject {
 
         if let preview {
             switch preview.source {
-            case .dockItem(let id, let wasPinned):
-                if wasPinned {
-                    pinned.removeAll { $0 == id }
-                } else if preview.targetPinnedIndex != nil {
-                    running.removeAll { $0 == id }
-                }
-                if let index = preview.targetPinnedIndex {
-                    pinned.insert(id, at: min(max(index, 0), pinned.count))
-                }
+            case .dockItem(let id, _):
+                pinned.removeAll { $0 == id }
+                running.removeAll { $0 == id }
+                insert(id, at: preview.place, pinned: &pinned, running: &running)
             case .externalApplication:
-                if let index = preview.targetPinnedIndex {
-                    pinned.insert(DockPanelMetrics.externalPlaceholderID, at: min(max(index, 0), pinned.count))
-                }
+                insert(DockPanelMetrics.externalPlaceholderID, at: preview.place, pinned: &pinned, running: &running)
             case .externalFolder, .dockFolder:
                 break // Placed by folderIDs(preview:).
             }
@@ -364,6 +395,19 @@ final class DockController: ObservableObject {
             showTrash: settings.showTrash,
             maxLength: maxBarLength
         )
+    }
+
+    private func insert(_ id: String, at place: DockPlace?, pinned: inout [String], running: inout [String]) {
+        switch place?.section {
+        case .pinned?:
+            pinned.insert(id, at: min(max(place?.index ?? 0, 0), pinned.count))
+        case .running?:
+            // OrbDock's own tile, while it shows one, stays at the end.
+            let end = running.count - (running.last.map(appManager.isSelf) == true ? 1 : 0)
+            running.insert(id, at: min(max(place?.index ?? 0, 0), end))
+        default:
+            break
+        }
     }
 
     /// Folder stacks that still exist on disk.
@@ -382,8 +426,8 @@ final class DockController: ObservableObject {
             folders.append(DockPanelMetrics.externalFolderPlaceholderID)
         case .dockFolder(let path)?:
             folders.removeAll { $0 == path }
-            if let index = preview?.targetFolderIndex {
-                folders.insert(path, at: min(max(index, 0), folders.count))
+            if let place = preview?.place {
+                folders.insert(path, at: min(max(place.index, 0), folders.count))
             }
         default:
             break
@@ -416,10 +460,6 @@ final class DockController: ObservableObject {
     private func barLocal(_ screenPoint: CGPoint, in layout: DockLayout? = nil) -> CGPoint {
         let glass = glassRectOnScreen(for: layout)
         return CGPoint(x: screenPoint.x - glass.minX, y: glass.maxY - screenPoint.y)
-    }
-
-    private func panelLocal(_ screenPoint: CGPoint) -> CGPoint {
-        CGPoint(x: screenPoint.x - panel.frame.minX, y: panel.frame.maxY - screenPoint.y)
     }
 
     /// Slot frame converted to screen coordinates (for anchoring popovers).
@@ -474,7 +514,7 @@ final class DockController: ObservableObject {
 
     /// The hover magnification right now: every tile's scale and how far it is pushed aside.
     var magnifier: DockMagnifier {
-        guard dragState == nil, let pointer = pointerMainOffset else { return .none }
+        guard dragState == nil || dragEnding != nil, let pointer = pointerMainOffset else { return .none }
         return DockMagnifier(
             amount: settings.effectiveMagnification,
             reach: layout.tileExtent * DockMagnifier.reachInTiles,
@@ -736,7 +776,9 @@ final class DockController: ObservableObject {
             setHover(nil, mainOffset: nil)
             return
         }
-        let isMouseSessionActive = pressedSlot != nil || dragState != nil
+        // A tile on its way down lands on a Dock that holds still.
+        guard dragEnding == nil else { return }
+        let isMouseSessionActive = pressTarget != nil || dragState != nil
         let inside = interactiveRect.contains(point)
         let insideStrip = stripRectOnScreen?.contains(point) ?? false
         if !isMouseSessionActive {
@@ -945,25 +987,14 @@ final class DockController: ObservableObject {
                 showMenu: { [weak self, weak view] in
                     // Menus block until dismissed; let the assistive request return first.
                     DispatchQueue.main.async {
-                        guard let self, let view, let slot = self.layout.slot(for: kind) else { return }
-                        self.showAccessibilityMenu(for: slot, in: view)
+                        guard let self, let view else { return }
+                        self.showContextMenu(for: kind, in: view)
                     }
                 }
             ))
             accessibilityTiles[kind] = element
             return element
         }
-    }
-
-    private func showAccessibilityMenu(for slot: DockSlot, in view: NSView) {
-        guard let window = view.window else { return }
-        let rect = screenRect(of: slot)
-        let point = window.convertPoint(fromScreen: CGPoint(x: rect.midX, y: rect.midY))
-        guard let event = NSEvent.mouseEvent(
-            with: .rightMouseDown, location: point, modifierFlags: [], timestamp: Self.now,
-            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
-        ) else { return }
-        showContextMenu(for: slot.kind, event: event, in: view)
     }
 
     /// The open window strip's previews as buttons.
@@ -1165,10 +1196,11 @@ final class DockController: ObservableObject {
     // MARK: - Mouse Input From The Bar
 
     func mouseDown(event: NSEvent, in view: NSView) {
+        endDrag()
         endKeyboard()
         let slot = slot(atScreenPoint: NSEvent.mouseLocation)
         if event.modifierFlags.contains(.control) {
-            showContextMenu(for: slot?.kind, event: event, in: view)
+            showContextMenu(for: slot?.kind, in: view)
             return
         }
         if popover.isShown && slot?.kind != openStack {
@@ -1176,6 +1208,10 @@ final class DockController: ObservableObject {
         }
         closeStrip(animated: true)
         pressOrigin = NSEvent.mouseLocation
+        pressTarget = slot?.kind
+        if let slot, dragSource(for: slot.kind) != nil {
+            heldPanel.prepare(over: currentScreen)
+        }
         hold(.pressed)
         withAnimation(.easeOut(duration: 0.08)) {
             pressedSlot = slot?.kind
@@ -1183,18 +1219,28 @@ final class DockController: ObservableObject {
     }
 
     func mouseDragged(event: NSEvent) {
-        guard let pressed = pressedSlot, let origin = pressOrigin else { return }
+        guard let pressed = pressTarget, let origin = pressOrigin else { return }
         let point = NSEvent.mouseLocation
         if dragState == nil {
-            guard hypot(point.x - origin.x, point.y - origin.y) > DockPanelMetrics.dragStartDistance,
-                  let source = dragSource(for: pressed) else { return }
+            let travel = hypot(point.x - origin.x, point.y - origin.y)
+            guard let source = dragSource(for: pressed) else {
+                // A tile that can't be picked up lets go as the pointer leaves it, like a button.
+                let shown = isOn(pressed, at: point) ? pressed : nil
+                if pressedSlot != shown {
+                    withAnimation(.easeOut(duration: 0.12)) { pressedSlot = shown }
+                }
+                return
+            }
+            guard travel > DockPanelMetrics.dragStartDistance, let slot = layout.slot(for: pressed) else { return }
             hold(.drag)
             closePopover()
             closeStrip(animated: false)
-            setHover(nil, mainOffset: nil)
-            dragState = DockDragState(source: source, panelPoint: panelLocal(point), isRemoving: false)
-            updateItemDrag(to: point, isPickup: true)
-            return
+            // Held by the spot under the pointer as the drag began, however far this first event went.
+            let start = DockPanelMetrics.dragStartDistance / travel
+            pickUp(slot, as: source, at: CGPoint(
+                x: origin.x + (point.x - origin.x) * start,
+                y: origin.y + (point.y - origin.y) * start
+            ))
         }
         updateItemDrag(to: point)
     }
@@ -1215,6 +1261,7 @@ final class DockController: ObservableObject {
     func mouseUp(event: NSEvent) {
         defer {
             pressOrigin = nil
+            pressTarget = nil
             withAnimation(.easeOut(duration: 0.12)) { pressedSlot = nil }
             release(.pressed)
         }
@@ -1222,13 +1269,19 @@ final class DockController: ObservableObject {
             finishItemDrag()
             return
         }
-        guard let pressed = pressedSlot,
-              slot(atScreenPoint: NSEvent.mouseLocation)?.kind == pressed else { return }
+        heldPanel.putAway()
+        guard let pressed = pressTarget, isOn(pressed, at: NSEvent.mouseLocation) else { return }
         performClick(on: pressed, modifiers: event.modifierFlags)
     }
 
+    private func isOn(_ kind: DockSlotKind, at point: CGPoint) -> Bool {
+        interactiveRect.contains(point) && slot(atScreenPoint: point)?.kind == kind
+    }
+
     func rightMouseDown(event: NSEvent, in view: NSView) {
-        showContextMenu(for: slot(atScreenPoint: NSEvent.mouseLocation)?.kind, event: event, in: view)
+        // Not in the middle of a press or a drag with the other button.
+        guard pressTarget == nil else { return }
+        showContextMenu(for: slot(atScreenPoint: NSEvent.mouseLocation)?.kind, in: view)
     }
 
     private func performClick(on kind: DockSlotKind, modifiers: NSEvent.ModifierFlags) {
@@ -1251,85 +1304,198 @@ final class DockController: ObservableObject {
 
     // MARK: - Drag Reordering
 
-    private func updateItemDrag(to point: CGPoint, isPickup: Bool = false) {
-        guard var state = dragState else { return }
-        let base = baseLayout
-        let local = barLocal(point, in: base)
-        let interior = base.interiorDistance(of: local)
-        let main = base.mainOffset(of: local)
+    /// Moves a tile from the Dock into the hand, looking exactly as it did.
+    private func pickUp(_ slot: DockSlot, as source: DockDragState.Source, at point: CGPoint) {
+        let scale = magnifier.scale(at: slot.mainCenter(vertical: layout.isVertical))
+        let pointer = heldPanel.local(point)
+        let grip = TileGrip(pointer: pointer, center: heldCenter(of: slot), scale: scale, foot: foot(of: slot))
+        held.pickUp(CarriedTile(
+            kind: slot.kind,
+            size: slot.iconSize,
+            edge: layout.edge,
+            band: layout.outerBand(of: slot),
+            grip: grip,
+            scale: scale,
+            center: grip.center(under: pointer)
+        ))
+        setHover(nil, mainOffset: nil)
+        dragState = DockDragState(source: source, place: home(of: source))
+    }
 
-        state.panelPoint = panelLocal(point)
-        let previous = dragState
-
-        switch state.source {
-        case .dockItem(let id, let wasPinned):
-            state.isRemoving = wasPinned && interior > DockPanelMetrics.removeDistance
-            if state.isRemoving {
-                state.targetPinnedIndex = nil
-            } else if wasPinned {
-                state.targetPinnedIndex = base.pinnedInsertionIndex(forMainOffset: main, excluding: id)
-            } else {
-                let overPinned = main <= base.pinnedSectionEnd + base.tileExtent / 2
-                    && interior < DockPanelMetrics.removeDistance
-                state.targetPinnedIndex = overPinned
-                    ? base.pinnedInsertionIndex(forMainOffset: main, excluding: nil)
-                    : nil
-            }
+    /// The place a tile was picked up from.
+    private func home(of source: DockDragState.Source) -> DockPlace? {
+        switch source {
+        case .dockItem(let id, wasPinned: true):
+            return appManager.pinnedItems.firstIndex { $0.id == id }.map { DockPlace(section: .pinned, index: $0) }
+        case .dockItem(let id, wasPinned: false):
+            return appManager.runningOnlyItems.firstIndex { $0.id == id }.map { DockPlace(section: .running, index: $0) }
         case .dockFolder(let path):
-            state.isRemoving = interior > DockPanelMetrics.removeDistance
-            state.targetFolderIndex = state.isRemoving
-                ? nil
-                : base.folderInsertionIndex(forMainOffset: main, excluding: path)
-        case .externalApplication, .externalFolder:
-            return // Follow the system's drag session instead (draggingUpdated).
+            return visibleFolders.firstIndex(of: path).map { DockPlace(section: .files, index: $0) }
+        case .externalApplication:
+            return DockPlace(section: .pinned, index: appManager.pinnedItems.count)
+        case .externalFolder:
+            return nil // Always joins the stacks at their end.
         }
-        // Lifting a tile out of its own place is not a move yet, so it gives no tick.
-        if !isPickup, previous?.targetPinnedIndex != state.targetPinnedIndex
-            || previous?.targetFolderIndex != state.targetFolderIndex {
-            HapticsManager.shared.snap()
-        }
+    }
 
+    /// Where a slot's tile rests, as drawn, in the held panel.
+    private func heldCenter(of slot: DockSlot) -> CGPoint {
+        let center = displayedCenter(of: slot)
+        let screen = CGPoint(
+            x: panel.frame.minX + barFrame.minX + center.x,
+            y: panel.frame.maxY - barFrame.minY - center.y
+        )
+        return heldPanel.local(screen)
+    }
+
+    /// The point a tile grows from, measured from its centre.
+    private func foot(of slot: DockSlot) -> CGPoint {
+        let anchor = layout.edge.anchor
+        return CGPoint(x: (anchor.x - 0.5) * slot.iconSize, y: (anchor.y - 0.5) * slot.iconSize)
+    }
+
+    private func updateItemDrag(to point: CGPoint) {
+        guard var state = dragState, dragEnding == nil else { return }
+        held.move(to: heldPanel.local(point), at: Self.now)
+        guard let tile = held.tile else { return }
+        // The Dock answers to where the tile is seen, not to where on it the pointer happens to be.
+        let center = heldPanel.screenPoint(tile.drawnCenter)
+        let base = baseLayout
+        state.setInteriorDistance(base.interiorDistance(of: barLocal(center, in: base)), at: Self.now)
+        if state.isRemoving {
+            state.place = nil
+        } else if state.outSince != nil {
+            state.place = home(of: state.source)
+        } else {
+            state.place = nearestPlace(for: state, at: center)
+        }
+        guard state != dragState else { return }
+
+        if dragState?.place != state.place { HapticsManager.shared.snap() }
+        held.setRemoving(state.isRemoving)
         withAnimation(DockMotion.settle) {
             dragState = state
             recomputeLayout()
         }
     }
 
+    /// The place closest to a screen point in the Dock as it would be with the dragged tile in it.
+    ///
+    /// Apps go to whichever side of the divider the point is on: kept in the Dock, or there for as
+    /// long as they run. The divider moves over as a tile crosses it, so it takes a deliberate
+    /// step back to change sides again.
+    private func nearestPlace(for state: DockDragState, at point: CGPoint) -> DockPlace? {
+        guard let start = state.place ?? home(of: state.source) else { return nil }
+        func arranged(at place: DockPlace) -> (layout: DockLayout, offset: CGFloat) {
+            var placed = state
+            placed.place = place
+            let layout = DockLayout.make(layoutInput(preview: placed))
+            return (layout, layout.mainOffset(of: barLocal(point, in: layout)))
+        }
+
+        var (layout, offset) = arranged(at: start)
+        var section = start.section
+        if case .dockItem(let id, _) = state.source {
+            section = canStayWhileRunning(id) && offset > layout.pinnedDivider ? .running : .pinned
+        }
+        if section != start.section {
+            (layout, offset) = arranged(at: DockPlace(section: section, index: 0))
+        }
+        let current = section == state.place?.section ? state.place?.index : nil
+        return DockPlace(section: section, index: layout.nearestPlace(to: offset, in: section, keeping: current))
+    }
+
+    /// Whether an app would still be on the Dock without being pinned.
+    private func canStayWhileRunning(_ id: String) -> Bool {
+        guard settings.showRunningApps, let item = appManager.item(withID: id) else { return false }
+        return item.isRunning && !item.isBackgroundOnly
+    }
+
+    /// The hand has let go. The drag itself goes on until the tile is in its place, so the Dock
+    /// keeps its shape, and stays on screen, for the tile to land on.
     private func finishItemDrag() {
-        guard let state = dragState else { return }
+        guard var state = dragState else { return }
+        if state.removesTile(at: Self.now) {
+            HapticsManager.shared.snap()
+            held.leave()
+            endDrag(after: 0.2)
+            return
+        }
+        if state.isRemoving {
+            state.outSince = nil
+            state.place = home(of: state.source)
+            withAnimation(DockMotion.settle) {
+                dragState = state
+                recomputeLayout()
+            }
+        }
+        land()
+    }
+
+    private func land() {
+        guard let slot = dragState?.draggedKind.flatMap(layout.slot(for:)), !DockEmergeMotion.reduceMotion else {
+            endDrag()
+            return
+        }
+        // The Dock magnifies under the pointer while the tile comes down, so the tile lands at the
+        // size it will have there instead of shrinking first and growing again.
+        let work = DispatchWorkItem { [weak self] in self?.endDrag() }
+        dragEnding = work
+        let point = NSEvent.mouseLocation
+        pointerMainOffset = interactiveRect.contains(point) ? layout.mainOffset(of: barLocal(point)) : nil
+        let touchdown = held.land(
+            at: heldCenter(of: slot),
+            scale: magnifier.scale(at: slot.mainCenter(vertical: layout.isVertical)),
+            foot: foot(of: slot),
+            now: Self.now
+        )
+        DispatchQueue.main.asyncAfter(deadline: .now() + touchdown, execute: work)
+    }
+
+    private func endDrag(after delay: TimeInterval) {
+        let work = DispatchWorkItem { [weak self] in self?.endDrag() }
+        dragEnding = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// The tile has touched down, or is gone: only now does anything change for good. Called early,
+    /// it cuts the landing short (a new press can't wait for it).
+    private func endDrag() {
+        guard let state = dragState, state.draggedKind != nil else { return }
+        dragEnding?.cancel()
+        dragEnding = nil
+        // Felt first: saving the new order takes a frame or two.
+        if !state.isRemoving { HapticsManager.shared.confirm() }
+
         switch state.source {
-        case .dockItem(let id, let wasPinned):
+        case .dockItem(let id, _):
             guard let item = appManager.item(withID: id) else { break }
-            if wasPinned && state.isRemoving {
-                appManager.unpin(item)
-                HapticsManager.shared.snap()
-            } else if let index = state.targetPinnedIndex {
-                if wasPinned {
-                    appManager.movePinned(item, toVisibleIndex: index)
-                } else {
-                    appManager.pin(item, at: index)
-                }
-                HapticsManager.shared.confirm()
+            guard let place = state.place else {
+                if state.isRemoving { appManager.unpin(item) }
+                break
+            }
+            guard place != home(of: state.source) else { break }
+            switch (place.section, item.isPinned) {
+            case (.running, _): appManager.moveToRunning(item, at: place.index)
+            case (_, true): appManager.movePinned(item, toVisibleIndex: place.index)
+            case (_, false): appManager.pin(item, at: place.index)
             }
         case .dockFolder(let path):
             if state.isRemoving {
                 settings.removeFolderStack(path)
-                HapticsManager.shared.snap()
-            } else if let index = state.targetFolderIndex {
-                settings.moveFolderStack(path, toVisibleIndex: index, among: visibleFolders)
-                HapticsManager.shared.confirm()
+            } else if let place = state.place {
+                settings.moveFolderStack(path, toVisibleIndex: place.index, among: visibleFolders)
             }
         case .externalApplication, .externalFolder:
             break
         }
-        clearDrag()
-    }
 
-    private func clearDrag() {
         withAnimation(DockMotion.settle) {
             dragState = nil
             recomputeLayout()
         }
+        held.putDown()
+        heldPanel.putAway()
         release(.drag)
     }
 
@@ -1347,13 +1513,10 @@ final class DockController: ObservableObject {
         let hitKind = hit?.kind
         if applications.count == urls.count, hitKind != .trash, let app = applications.first,
            !isAlreadyPinned(app) {
-            let index = base.pinnedInsertionIndex(forMainOffset: base.mainOffset(of: local), excluding: nil)
-            let state = DockDragState(
-                source: .externalApplication(app),
-                panelPoint: panelLocal(screenPoint),
-                targetPinnedIndex: index,
-                isRemoving: false
-            )
+            // The system draws what is dragged in; the Dock only makes room for it.
+            var state = DockDragState(source: .externalApplication(app))
+            if state.source == dragState?.source { state.place = dragState?.place }
+            state.place = nearestPlace(for: state, at: screenPoint)
             if state != dragState {
                 withAnimation(DockMotion.settle) {
                     dragState = state
@@ -1374,12 +1537,7 @@ final class DockController: ObservableObject {
         }
         if urls.count == 1, let folder = urls.first, Self.isPlainFolder(folder), !entersStack,
            hitKind?.appID == nil, hitKind != .trash, !settings.folderStacks.contains(folder.standardizedFileURL.path) {
-            let state = DockDragState(
-                source: .externalFolder(folder),
-                panelPoint: panelLocal(screenPoint),
-                targetPinnedIndex: nil,
-                isRemoving: false
-            )
+            let state = DockDragState(source: .externalFolder(folder))
             if state != dragState {
                 withAnimation(DockMotion.settle) {
                     dragState = state
@@ -1423,7 +1581,7 @@ final class DockController: ObservableObject {
     func performDrop(urls: [URL]) -> Bool {
         defer { endExternalDrop() }
         if let state = dragState, case .externalApplication(let url) = state.source {
-            appManager.pinApplication(at: url, index: state.targetPinnedIndex)
+            appManager.pinApplication(at: url, index: state.place?.index)
             HapticsManager.shared.confirm()
             return true
         }
@@ -1945,7 +2103,8 @@ final class DockController: ObservableObject {
 
     // MARK: - Context Menus
 
-    private func showContextMenu(for kind: DockSlotKind?, event: NSEvent, in view: NSView) {
+    private func showContextMenu(for kind: DockSlotKind?, in view: NSView) {
+        endDrag()
         endKeyboard()
         closePopover()
         closeStrip(animated: false)
@@ -1967,8 +2126,27 @@ final class DockController: ObservableObject {
         }
         hold(.contextMenu)
         setHover(nil, mainOffset: nil)
-        NSMenu.popUpContextMenu(menu, with: event, for: view)
+        // Off to the side, the menu no longer covers its tile: the tile shows whose menu it is.
+        withAnimation(.easeOut(duration: 0.08)) { pressedSlot = kind }
+        popUp(menu, beside: kind.flatMap(layout.slot(for:)), in: view)
+        withAnimation(.easeOut(duration: 0.12)) { pressedSlot = nil }
         release(.contextMenu)
+    }
+
+    /// Opens a menu where a stack's panel would open: beside the Dock, centred on its tile. At the
+    /// pointer it would lie over the icons, with its last rows against the edge of the screen.
+    private func popUp(_ menu: NSMenu, beside slot: DockSlot?, in view: NSView) {
+        guard let window = view.window else { return }
+        let glass = glassRectOnScreen()
+        let pointer = NSEvent.mouseLocation
+        let anchor = slot.map(screenRect(of:)) ?? (layout.isVertical
+            ? CGRect(x: glass.minX, y: pointer.y, width: glass.width, height: 0)
+            : CGRect(x: pointer.x, y: glass.minY, width: 0, height: glass.height))
+        let frame = DockPopoverPlacement.windowFrame(
+            size: DockMenus.shownSize(of: menu), anchor: anchor, edge: layout.edge, visible: currentScreen.visibleFrame, margin: 0
+        )
+        let topLeft = window.convertPoint(fromScreen: CGPoint(x: frame.minX, y: frame.maxY))
+        menu.popUp(positioning: nil, at: view.convert(topLeft, from: nil), in: view)
     }
 
     func openPreferences(tab: PreferencesTab? = nil) {

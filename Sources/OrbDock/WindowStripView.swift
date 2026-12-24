@@ -117,9 +117,10 @@ private struct WindowCardView: View {
             .animation(DockMotion.track, value: isHovered)
             .animation(.easeOut(duration: 0.2), value: thumbnail != nil)
 
+            // A constant weight: bolding on hover would cut the title elsewhere under the pointer.
             Text(card.title)
-                .font(.dock(.caption, isHovered ? .semibold : .medium))
-                .foregroundStyle(.primary)
+                .font(.dock(.caption, .medium))
+                .foregroundStyle(.primary.opacity(isHovered ? 1 : 0.85))
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .padding(.horizontal, 4)

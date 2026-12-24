@@ -71,17 +71,6 @@ struct DockRootView: View {
                 .opacity(controller.isShown ? 1 : 0)
             }
             .allowsHitTesting(controller.isShown)
-
-            if let drag = controller.dragState {
-                FloatingDragIcon(
-                    image: dragImage(for: drag),
-                    size: layout.iconSize * 1.06,
-                    isRemoving: drag.isRemoving,
-                    theme: settings.appearanceTheme
-                )
-                .position(drag.panelPoint)
-                .allowsHitTesting(false)
-            }
         }
         .frame(width: panel.width, height: panel.height, alignment: .topLeading)
         .animation(DockMotion.settle, value: layout)
@@ -189,7 +178,7 @@ struct DockRootView: View {
         let layout = controller.layout
         let gap: CGFloat = 10 + controller.interiorLift
         let center = controller.displayedCenter(of: slot)
-        let height: CGFloat = 28
+        let height = DockTooltip.height
         let sideWidth: CGFloat = 220
 
         switch layout.edge {
@@ -219,17 +208,6 @@ struct DockRootView: View {
                 alignment: .trailing,
                 growAnchor: .trailing
             )
-        }
-    }
-
-    private func dragImage(for drag: DockDragState) -> NSImage {
-        switch drag.source {
-        case .dockItem(let id, _):
-            return appManager.item(withID: id)?.icon ?? NSImage()
-        case .externalApplication(let url), .externalFolder(let url):
-            return NSWorkspace.shared.icon(forFile: url.path)
-        case .dockFolder(let path):
-            return files.folderIcon(for: path)
         }
     }
 }
@@ -345,6 +323,8 @@ struct DockBarView: View {
         let scale = magnification(for: slot, layout: layout)
         let isPressed = controller.pressedSlot == slot.kind
         let isDropTarget = controller.dropTarget == slot.kind
+        // Its place is kept here while the tile itself is in the hand (see HeldTileView).
+        let isAway = controller.dragState?.draggedKind == slot.kind
         let anchor = layout.edge.anchor
         let reflection = DockReflectionConfig(
             style: settings.reflectionStyle,
@@ -355,7 +335,7 @@ struct DockBarView: View {
 
         switch slot.kind {
         case .app(let id):
-            if id == DockPanelMetrics.externalPlaceholderID || id == controller.dragState?.draggedItemID {
+            if id == DockPanelMetrics.externalPlaceholderID {
                 Color.clear
             } else if let item = appManager.item(withID: id) {
                 AppTileView(
@@ -369,7 +349,8 @@ struct DockBarView: View {
                     isLaunching: appManager.launchingIDs.contains(id),
                     isRequestingAttention: settings.showAttention && attention.isRequesting(item),
                     badge: settings.showBadges ? badges.badge(for: item) : nil,
-                    reflection: reflection
+                    reflection: reflection,
+                    presence: isAway ? .away : .docked
                 )
             }
         case .trayStack:
@@ -383,7 +364,7 @@ struct DockBarView: View {
             .scaleEffect(scale, anchor: anchor)
             .animation(DockMotion.track, value: scale)
         case .folder(let path):
-            if path == DockPanelMetrics.externalFolderPlaceholderID || path == controller.dragState?.draggedFolderPath {
+            if path == DockPanelMetrics.externalFolderPlaceholderID {
                 Color.clear
             } else {
                 FolderStackTileView(
@@ -398,6 +379,7 @@ struct DockBarView: View {
                 )
                 .scaleEffect(scale, anchor: anchor)
                 .animation(DockMotion.track, value: scale)
+                .handedOver(isAway)
             }
         case .trash:
             TrashTileView(
@@ -461,7 +443,23 @@ struct IconImage: View {
     }
 }
 
+private extension View {
+    /// Hides a tile while its twin is in the hand. The two are drawn alike, so they trade places
+    /// within a frame: any fade would show both.
+    func handedOver(_ isAway: Bool) -> some View {
+        opacity(isAway ? 0 : 1).animation(nil, value: isAway)
+    }
+}
+
 struct AppTileView: View {
+    enum Presence {
+        case docked
+        /// Picked up: only the running light is left, going out.
+        case away
+        /// The tile in the hand. The light belongs to the glass, not to it.
+        case inHand
+    }
+
     let item: DockItem
     let iconSize: CGFloat
     let edge: DockEdge
@@ -473,6 +471,7 @@ struct AppTileView: View {
     let isRequestingAttention: Bool
     let badge: String?
     let reflection: DockReflectionConfig
+    var presence = Presence.docked
 
     /// Ripples sent across the lake: one when a launch finishes, one on every attention hop.
     @State private var ripples = 0
@@ -486,13 +485,6 @@ struct AppTileView: View {
                 .iconMotion(.attention, isActive: isRequestingAttention, size: iconSize, edge: edge)
                 .iconMotion(.float, isActive: isLaunching, size: iconSize, edge: edge)
                 .dockReflection(reflection, tileSize: iconSize, pulse: isPressed, wave: ripples)
-                .overlay {
-                    if isDropTarget {
-                        RoundedRectangle(cornerRadius: iconSize * 0.26, style: .continuous)
-                            .strokeBorder(Color.accentColor.opacity(0.9), lineWidth: 2)
-                            .padding(-3)
-                    }
-                }
                 .overlay(alignment: .topTrailing) {
                     if let badge {
                         BadgeView(text: badge, iconSize: iconSize)
@@ -504,6 +496,7 @@ struct AppTileView: View {
                 .scaleEffect(scale * (isDropTarget ? 1.12 : 1), anchor: anchor)
                 .animation(DockMotion.track, value: scale)
                 .animation(DockMotion.pop, value: isDropTarget)
+                .handedOver(presence == .away)
 
             // Above the icon so the light sits on the reflection, like light on water.
             RunningLight(state: lightState, edge: edge, iconSize: iconSize)
@@ -526,6 +519,7 @@ struct AppTileView: View {
     }
 
     private var lightState: RunningLight.State {
+        guard presence == .docked else { return .off }
         if isLaunching { return .launching }
         guard item.isRunning else { return .off }
         if isRequestingAttention { return .attention }
@@ -769,7 +763,7 @@ private extension Array {
 /// A folder stack: its newest items fanned like the native Dock's stacks (with the folder's own
 /// icon as a corner badge, so Downloads and Documents stay tellable apart), or just the folder
 /// icon. A file landing in the folder drops onto the tile, which bounces and ripples the lake.
-private struct FolderStackTileView: View {
+struct FolderStackTileView: View {
     let path: String
     @ObservedObject var files: FileStackManager
     let iconSize: CGFloat
@@ -780,16 +774,19 @@ private struct FolderStackTileView: View {
     let reflection: DockReflectionConfig
 
     /// The arrival whose drop has started. While a newer one is pending, the newest file is
-    /// held above the stack, so it never flashes in place before falling.
-    @State private var droppedSerial = 0
+    /// held above the stack, so it never flashes in place before falling. Nil until the tile has
+    /// appeared: what arrived before that is simply there.
+    @State private var droppedSerial: Int?
     /// 0 while the newest file hangs above the stack, 1 once it has landed.
     @State private var dropProgress: CGFloat = 1
+    /// Files that have hit the stack, each sending a ripple across the lake as it does.
+    @State private var impacts = 0
 
     var body: some View {
         let recent = Array(files.entries(for: path).prefix(3))
         let arrival = files.arrival(for: path)
         let arrivalSerial = arrival?.serial ?? 0
-        let progress = arrivalSerial != droppedSerial ? 0 : dropProgress
+        let progress = arrivalSerial != droppedSerial ?? arrivalSerial ? 0 : dropProgress
         let anchor = reflection.edge.anchor
         ZStack {
             if displayMode == .folder || recent.isEmpty {
@@ -823,14 +820,15 @@ private struct FolderStackTileView: View {
         } keyframes: { _ in
             // Wait for the file to fall, give a little on impact, then settle.
             KeyframeTrack {
-                CubicKeyframe(1, duration: 0.2)
+                CubicKeyframe(1, duration: DockMotion.flowContact)
                 SpringKeyframe(1.1, duration: 0.12, spring: .snappy)
                 SpringKeyframe(1, duration: 0.5, spring: .bouncy)
             }
         }
-        .dockReflection(reflection, tileSize: iconSize, pulse: isPressed, wave: arrivalSerial)
+        .dockReflection(reflection, tileSize: iconSize, pulse: isPressed, wave: impacts)
         .scaleEffect(isDropTarget ? 1.12 : 1, anchor: anchor)
         .animation(DockMotion.pop, value: isDropTarget)
+        .onAppear { droppedSerial = droppedSerial ?? arrivalSerial }
         .onChange(of: arrivalSerial) { _, serial in
             startDrop(serial)
         }
@@ -849,6 +847,9 @@ private struct FolderStackTileView: View {
             withAnimation(DockMotion.flow) {
                 dropProgress = 1
             }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + DockMotion.flowContact) {
+            impacts += 1
         }
     }
 
@@ -910,7 +911,7 @@ private struct TrashTileView: View {
         IconImage(image: trashIcon, size: iconSize)
             .brightness(isPressed ? -0.2 : 0)
             .dockReflection(reflection, tileSize: iconSize, pulse: isPressed)
-            .scaleEffect(isDropTarget ? 1.12 : 1)
+            .scaleEffect(isDropTarget ? 1.12 : 1, anchor: reflection.edge.anchor)
             .animation(DockMotion.pop, value: isDropTarget)
     }
 
@@ -934,6 +935,8 @@ enum SystemTrashIcons {
 // MARK: - Overlays
 
 struct DockTooltip: View {
+    static let height: CGFloat = 28
+
     let text: String
     let theme: AppearanceTheme
     var morphID: String? = nil
@@ -945,7 +948,7 @@ struct DockTooltip: View {
             .foregroundStyle(.primary)
             .lineLimit(1)
             .padding(.horizontal, 12)
-            .frame(height: 28)
+            .frame(height: Self.height)
             .orbGlass(theme: theme, in: Capsule(style: .continuous), fallbackCornerRadius: 14,
                       morphID: morphID, in: namespace)
             .fixedSize()
@@ -967,27 +970,6 @@ private struct EdgeHintView: View {
                 Capsule(style: .continuous)
                     .strokeBorder(Color.white.opacity(0.35), lineWidth: 0.5)
             )
-    }
-}
-
-private struct FloatingDragIcon: View {
-    let image: NSImage
-    let size: CGFloat
-    let isRemoving: Bool
-    let theme: AppearanceTheme
-
-    var body: some View {
-        VStack(spacing: 6) {
-            IconImage(image: image, size: size)
-                .shadow(color: .black.opacity(0.25), radius: 8, y: 4)
-                .opacity(isRemoving ? 0.55 : 0.95)
-                .scaleEffect(isRemoving ? 0.86 : 1)
-            if isRemoving {
-                DockTooltip(text: "移除", theme: theme)
-                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
-            }
-        }
-        .animation(DockMotion.settle, value: isRemoving)
     }
 }
 
