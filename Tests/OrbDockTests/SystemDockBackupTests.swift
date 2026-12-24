@@ -26,35 +26,36 @@ final class SystemDockBackupTests: XCTestCase {
     // MARK: Restoring
 
     private typealias Live = SystemDockManager.LiveDockValues
-    private let hiddenByOrbDock = Live(autohide: true, delay: 1000, modifier: 0, tileSize: 16, magnification: false)
-
-    private func arguments(_ backup: SystemDockManager.DockBackup?, _ live: SystemDockManager.LiveDockValues) -> [String] {
-        SystemDockManager.restoreSteps(from: backup, live: live).map { $0.arguments.filter { $0 != "com.apple.dock" }.joined(separator: " ") }
-    }
+    private let hiddenByOrbDock = SystemDockManager.takenOver(edge: .left, modifier: nil)
+    /// As OrbDock 1.4 left the Dock.
+    private let hiddenByOldOrbDock = Live(autohide: true, delay: 1000, modifier: 0, tileSize: 16, magnification: false, orientation: "right")
 
     func testRestoringPutsBackEveryValueTheUserHad() {
-        let live = Live(autohide: true, delay: nil, modifier: 0.4, tileSize: 73, magnification: true)
-        let backup = SystemDockManager.backup(existing: nil, live: live)
-        XCTAssertEqual(arguments(backup, hiddenByOrbDock), [
-            "write autohide -bool true",
-            "delete autohide-delay",
-            "write autohide-time-modifier -float 0.4",
-            "write tilesize -float 73.0",
-            "write magnification -bool true",
-        ])
+        let own = Live(
+            autohide: true, delay: nil, modifier: 0.4, tileSize: 73, magnification: true, orientation: "right", noBouncing: nil
+        )
+        let backup = SystemDockManager.backup(existing: nil, live: own)
+        XCTAssertEqual(SystemDockManager.original(from: backup, live: hiddenByOrbDock), own)
+    }
+
+    func testValuesThatWereNeverSetAreUnsetAgain() {
+        let backup = SystemDockManager.backup(existing: nil, live: Live())
+        XCTAssertEqual(SystemDockManager.original(from: backup, live: hiddenByOrbDock), Live())
     }
 
     func testWithoutABackupTheTinyIconsGoToo() {
-        XCTAssertEqual(arguments(nil, hiddenByOrbDock), [
-            "delete autohide-delay", "delete autohide-time-modifier",
-            "delete tilesize", "delete magnification",
-            "write autohide -bool false",
-        ])
+        XCTAssertEqual(SystemDockManager.original(from: nil, live: hiddenByOrbDock), Live(autohide: false))
+        XCTAssertEqual(
+            SystemDockManager.original(from: nil, live: hiddenByOldOrbDock), Live(autohide: false, orientation: "right"),
+            "the old OrbDock left the edge alone, so that is the user's own"
+        )
     }
 
     func testWithoutABackupTheUsersOwnIconSizeIsLeftAlone() {
         let live = Live(autohide: true, delay: 1000, modifier: 0, tileSize: 48, magnification: true)
-        XCTAssertFalse(arguments(nil, live).contains { $0.contains("tilesize") || $0.contains("magnification") })
+        let restored = SystemDockManager.original(from: nil, live: live)
+        XCTAssertEqual(restored.tileSize, 48)
+        XCTAssertEqual(restored.magnification, true)
     }
 
     func testOrbDocksOwnValuesAreNeverBackedUpAsTheUsers() {
@@ -65,19 +66,61 @@ final class SystemDockBackupTests: XCTestCase {
         XCTAssertFalse(backup.hadModifier)
         XCTAssertEqual(backup.tileSize?.isSet, false)
         XCTAssertEqual(backup.magnification?.isSet, false)
+        XCTAssertEqual(backup.orientation?.isSet, false)
+        XCTAssertEqual(backup.noBouncing?.isSet, false)
     }
 
     func testAnExistingBackupIsKeptAndOnlyFilledIn() {
-        let first = SystemDockManager.backup(existing: nil, live: Live(autohide: false, tileSize: 60))
+        let first = SystemDockManager.backup(existing: nil, live: Live(autohide: false, tileSize: 60, orientation: "bottom"))
         let again = SystemDockManager.backup(existing: first, live: hiddenByOrbDock)
         XCTAssertEqual(again.tileSize?.value, 60)
+        XCTAssertEqual(again.orientation?.value, "bottom")
         XCTAssertTrue(again.hadAutohide)
         XCTAssertFalse(again.autohideValue)
     }
 
+    // MARK: Taking Over
+
+    func testADockHiddenByAnOlderOrbDockIsTakenOverAgain() {
+        XCTAssertTrue(hiddenByOldOrbDock.isHiddenByOrbDock)
+        XCTAssertFalse(hiddenByOldOrbDock.isFullyTakenOver(edge: .right))
+
+        // Its backup knows nothing of the edge or the bounces: those are still the user's.
+        var backup = SystemDockManager.DockBackup(
+            hadAutohide: true, autohideValue: false, hadDelay: false, delayValue: 0, hadModifier: false, modifierValue: 0.5
+        )
+        backup.tileSize = .init(isSet: true, value: 73)
+        backup.magnification = .init(isSet: true, value: true)
+        let filled = SystemDockManager.backup(existing: backup, live: hiddenByOldOrbDock)
+        XCTAssertEqual(
+            SystemDockManager.original(from: filled, live: hiddenByOldOrbDock),
+            Live(autohide: false, tileSize: 73, magnification: true, orientation: "right")
+        )
+    }
+
+    func testTheHiddenDockBelongsOnOrbDocksEdge() {
+        XCTAssertTrue(hiddenByOrbDock.isFullyTakenOver(edge: .left))
+        XCTAssertFalse(hiddenByOrbDock.isFullyTakenOver(edge: .bottom), "OrbDock couldn't cover it there")
+    }
+
+    func testTurningAutoHideOffElsewhereUndoesTheTakeover() {
+        var live = hiddenByOrbDock
+        live.autohide = false
+        XCTAssertFalse(live.isHiddenByOrbDock)
+        XCTAssertFalse(live.isFullyTakenOver(edge: .left))
+    }
+
+    func testTheSizeSliderReachesTheSizeAskedFor() {
+        /// What the Dock makes of the slider's position.
+        func points(_ fraction: Float) -> Int { Int(Double(fraction) * 112 + 16) }
+        for size in [1, 16, 17, 48, 52, 64, 73, 127, 128] {
+            XCTAssertEqual(points(SystemDockControls.tileFraction(Double(size))), size)
+        }
+    }
+
     func testTheManualCommandUndoesEveryKeyOrbDockTouches() throws {
         let command = SystemDockManager.manualRecoveryCommand
-        for key in ["autohide-delay", "autohide-time-modifier", "tilesize", "magnification", "autohide "] {
+        for key in ["autohide-delay", "autohide-time-modifier", "tilesize", "magnification", "orientation", "no-bouncing", "autohide "] {
             XCTAssertTrue(command.contains("com.apple.dock \(key)"), key)
         }
         let readme = URL(fileURLWithPath: #filePath)

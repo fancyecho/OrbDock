@@ -1,51 +1,46 @@
 import XCTest
 @testable import OrbDock
 
-final class AttentionDetectorTests: XCTestCase {
-    /// A hidden bottom Dock as macOS reports it: every tile at y 961, just below a 956 pt screen.
-    private func bottomRow(bouncing title: String? = nil, lift: CGFloat = 0) -> [SystemDockTile] {
-        let apps = ["访达", "Claude", "微信", "QQ", "Notion"].enumerated().map { index, name in
-            SystemDockTile(
-                path: "/Applications/\(name).app",
-                title: name,
-                origin: CGPoint(x: 370 + CGFloat(index) * 77, y: name == title ? 961 - lift : 961),
-                isRunningApplication: true
-            )
-        }
-        let trash = SystemDockTile(path: nil, title: "废纸篓", origin: CGPoint(x: 800, y: 961), isRunningApplication: false)
-        return apps + [trash]
+final class AttentionRequestsTests: XCTestCase {
+    func testACriticalRequestLastsUntilTheAppTakesItBack() {
+        var requests = AttentionRequests()
+        requests.update(7, wantsAttention: true, at: 100)
+        requests.expire(at: 500)
+        XCTAssertEqual(requests.apps, [7])
+        XCTAssertNil(requests.nextEnd)
+        requests.update(7, wantsAttention: false, at: 501)
+        XCTAssertTrue(requests.apps.isEmpty)
     }
 
-    func testARestingDockAsksForNothing() {
-        XCTAssertTrue(AttentionDetector.bouncing(in: bottomRow()).isEmpty)
+    func testAnInformationalRequestIsShownLongEnoughToBeSeen() {
+        // The app's request is over a moment after it is made.
+        var requests = AttentionRequests()
+        requests.update(7, wantsAttention: true, at: 100)
+        requests.update(7, wantsAttention: false, at: 100.05)
+        XCTAssertEqual(requests.apps, [7])
+        XCTAssertEqual(try XCTUnwrap(requests.nextEnd), 100 + AttentionRequests.shortest, accuracy: 0.0001)
+        requests.expire(at: 100 + AttentionRequests.shortest)
+        XCTAssertTrue(requests.apps.isEmpty)
+        XCTAssertNil(requests.nextEnd)
     }
 
-    func testATileHoppingOutOfTheRowIsAskingForAttention() {
-        let bouncing = AttentionDetector.bouncing(in: bottomRow(bouncing: "微信", lift: 103))
-        XCTAssertEqual(bouncing.map(\.title), ["微信"])
+    func testAskingAgainKeepsTheRequestGoing() {
+        var requests = AttentionRequests()
+        requests.update(7, wantsAttention: true, at: 100)
+        requests.update(7, wantsAttention: false, at: 100.1)
+        requests.update(7, wantsAttention: true, at: 100.2)
+        requests.expire(at: 200)
+        XCTAssertEqual(requests.apps, [7])
     }
 
-    func testTheTailEndOfAHopStillCounts() {
-        XCTAssertEqual(AttentionDetector.bouncing(in: bottomRow(bouncing: "QQ", lift: 12)).map(\.title), ["QQ"])
-        XCTAssertTrue(AttentionDetector.bouncing(in: bottomRow(bouncing: "QQ", lift: 3)).isEmpty, "sub-pixel jitter is not a hop")
-    }
-
-    func testSideDocksBounceSideways() {
-        let column = (0..<5).map { index in
-            SystemDockTile(
-                path: "/Applications/App\(index).app",
-                title: "App\(index)",
-                origin: CGPoint(x: index == 2 ? 90 : -5, y: 200 + CGFloat(index) * 77),
-                isRunningApplication: true
-            )
-        }
-        XCTAssertEqual(AttentionDetector.bouncing(in: column).map(\.title), ["App2"])
-    }
-
-    func testOnlyRunningAppsCanAsk() {
-        var tiles = bottomRow()
-        tiles[0] = SystemDockTile(path: "/Applications/访达.app", title: "访达", origin: CGPoint(x: 370, y: 850), isRunningApplication: false)
-        XCTAssertTrue(AttentionDetector.bouncing(in: tiles).isEmpty)
+    func testGoingToTheAppAnswersItAtOnce() {
+        var requests = AttentionRequests()
+        requests.update(7, wantsAttention: true, at: 100)
+        requests.update(8, wantsAttention: true, at: 100)
+        requests.answer(7)
+        XCTAssertEqual(requests.apps, [8])
+        requests.update(7, wantsAttention: false, at: 101)
+        XCTAssertEqual(requests.apps, [8], "taking back an answered request changes nothing")
     }
 }
 

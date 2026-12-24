@@ -8,7 +8,10 @@ extension NSWindow.Level {
     static let orbDock = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)))
     /// Just beneath the Dock: a stack's window reaches over the bar with nothing but its shadow,
     /// which must fall behind the glass and never take a click meant for an icon.
-    static let orbDockPopover = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) - 1)
+    static let orbDockPopover = NSWindow.Level(rawValue: orbDock.rawValue - 1)
+    /// The same two over the native Dock, and with it over Mission Control.
+    static let orbDockCovering = NSWindow.Level(rawValue: orbDock.rawValue + 2)
+    static let orbDockPopoverCovering = NSWindow.Level(rawValue: orbDock.rawValue + 1)
 }
 
 /// The window class of everything OrbDock floats over the screen: the Dock, its stacks.
@@ -124,6 +127,9 @@ enum DockPanelMetrics {
     static let stripCloseDelay: TimeInterval = 0.28
     static let stripGap: CGFloat = 14
     static let stripEdgeInset: CGFloat = 10
+    /// How much closer to the screen edge OrbDock stands over the native Dock, which comes up a
+    /// point nearer to it.
+    static let coverEdgeShift: CGFloat = 2
 }
 
 /// Owns the Dock panel and turns pointer input into Dock behaviour: when to show and hide,
@@ -158,6 +164,7 @@ final class DockController: ObservableObject {
     let previews: WindowPreviewService
     let badges: DockBadgeService
     let attention: DockAttentionService
+    let systemDockWatcher: SystemDockWatcher
     let held = HeldTile()
     var onOpenPreferences: ((PreferencesTab?) -> Void)?
     var onClosePreferences: (() -> Void)?
@@ -202,7 +209,18 @@ final class DockController: ObservableObject {
     private var isClosingPopoverByKey = false
     private var accessibilityTiles: [DockSlotKind: DockAccessibilityElement] = [:]
     private var accessibilityCards: (strip: [WindowCardModel]?, elements: [DockAccessibilityElement]) = (nil, [])
+    /// Set while OrbDock stands over the native Dock in Mission Control or App Exposé.
+    private var cover: SystemDockCover?
     private let log = Logger(subsystem: "com.orbdock.app", category: "dock")
+
+    private struct SystemDockCover {
+        /// OrbDock was tucked away before, and goes back there afterwards.
+        let wasHidden: Bool
+        /// The user turned to OrbDock last, rather than to a window in Mission Control: an app that
+        /// comes to the front now was opened from here.
+        var isInUse = false
+        var isLeaving = false
+    }
 
     private enum HoldReason: Hashable {
         case pressed
@@ -211,6 +229,7 @@ final class DockController: ObservableObject {
         case drag
         case externalDrop
         case keyboard
+        case coveringSystemDock
     }
 
     init(
@@ -221,7 +240,8 @@ final class DockController: ObservableObject {
         systemDock: SystemDockManager = .shared,
         previews: WindowPreviewService = .shared,
         badges: DockBadgeService = .shared,
-        attention: DockAttentionService = .shared
+        attention: DockAttentionService = .shared,
+        systemDockWatcher: SystemDockWatcher = .shared
     ) {
         self.settings = settings
         self.appManager = appManager
@@ -231,6 +251,7 @@ final class DockController: ObservableObject {
         self.previews = previews
         self.badges = badges
         self.attention = attention
+        self.systemDockWatcher = systemDockWatcher
         self.engine = DockVisibilityEngine(config: .init(
             policy: settings.visibilityPolicy,
             linger: settings.lingerDuration.seconds
@@ -255,6 +276,7 @@ final class DockController: ObservableObject {
         updateObstructionMonitoring()
         updateBackdropMonitoring()
         watchForFullScreenApps()
+        watchSystemDock()
         greet()
     }
 
@@ -304,6 +326,16 @@ final class DockController: ObservableObject {
     }
 
     private func panelFrame(on screen: NSScreen) -> CGRect {
+        let frame = restingPanelFrame(on: screen)
+        guard cover != nil else { return frame }
+        switch settings.dockEdge {
+        case .bottom: return frame.offsetBy(dx: 0, dy: -DockPanelMetrics.coverEdgeShift)
+        case .left: return frame.offsetBy(dx: -DockPanelMetrics.coverEdgeShift, dy: 0)
+        case .right: return frame.offsetBy(dx: DockPanelMetrics.coverEdgeShift, dy: 0)
+        }
+    }
+
+    private func restingPanelFrame(on screen: NSScreen) -> CGRect {
         let frame = screen.frame
         let range = mainRange(on: screen)
         let depth = DockLayoutMetrics.edgeGap
@@ -596,9 +628,11 @@ final class DockController: ObservableObject {
             .dropFirst()
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
-                self?.closePopover()
-                self?.closeStrip(animated: false)
-                self?.pushDetector.reset()
+                guard let self else { return }
+                self.closePopover()
+                self.closeStrip(animated: false)
+                self.pushDetector.reset()
+                self.systemDock.follow(edge: self.settings.dockEdge)
             }
             .store(in: &cancellables)
 
@@ -819,6 +853,7 @@ final class DockController: ObservableObject {
             closePopover()
         }
         guard !interactiveRect.contains(point) else { return }
+        cover?.isInUse = false
         apply(engine.outsideClick())
     }
 
@@ -1115,6 +1150,76 @@ final class DockController: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: work)
     }
 
+    // MARK: - Standing In For The Native Dock
+
+    /// Mission Control and App Exposé bring the native Dock up however well it is hidden. OrbDock
+    /// comes up over it, so it is the Dock there too.
+    private func watchSystemDock() {
+        systemDockWatcher.onChange = { [weak self] onScreen in self?.systemDockChanged(onScreen: onScreen) }
+        systemDockWatcher.start()
+    }
+
+    private func systemDockChanged(onScreen: Bool) {
+        guard onScreen else {
+            uncoverSystemDock()
+            return
+        }
+        // Not while the Dock is being hidden or brought back, which also shows it for a moment.
+        guard systemDock.isSystemDockHidden, !systemDock.isBusy else { return }
+        coverSystemDock()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, self.systemDockWatcher.isDockOnScreen else { return }
+            self.systemDock.reassertHidden()
+        }
+    }
+
+    private func coverSystemDock() {
+        guard cover == nil else { return }
+        cover = SystemDockCover(wasHidden: !isShown)
+        panel.level = .orbDockCovering
+        popover.level = .orbDockPopoverCovering
+        if !isShown, let screen = systemDockScreen { currentScreenID = screen.displayID }
+        applyGeometry()
+        apply(engine.reveal(at: Self.now, summoned: true))
+        hold(.coveringSystemDock)
+        updateBackdropMonitoring()
+    }
+
+    /// The display the native Dock is on. It is on OrbDock's edge, so a step in from its frame is
+    /// well inside that display.
+    private var systemDockScreen: NSScreen? {
+        guard let dock = systemDock.frameOnScreen, let primary = NSScreen.screens.first else { return nil }
+        var point = CGPoint(x: dock.midX, y: primary.frame.maxY - dock.midY)
+        switch settings.dockEdge {
+        case .bottom: point.y += 4
+        case .left: point.x += 4
+        case .right: point.x -= 4
+        }
+        return NSScreen.screens.first { $0.frame.contains(point) }
+    }
+
+    private func uncoverSystemDock() {
+        guard let ended = cover else { return }
+        cover = nil
+        panel.level = .orbDock
+        popover.level = .orbDockPopover
+        release(.coveringSystemDock)
+        if ended.wasHidden, keepZoneDistance(NSEvent.mouseLocation) > 0 { apply(engine.forceHide()) }
+        // Steps back from the edge once it is out of sight, if that is where it is going.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self, self.cover == nil else { return }
+            self.applyGeometry()
+        }
+    }
+
+    /// Whatever is opened from the Dock is there to be seen, so Mission Control makes way for it.
+    /// The native Dock does the same.
+    private func leaveMissionControl() {
+        guard cover?.isLeaving == false else { return }
+        cover?.isLeaving = true
+        systemDock.leaveMissionControl()
+    }
+
     // MARK: - Smart Hide
 
     private func updateObstructionMonitoring() {
@@ -1156,8 +1261,10 @@ final class DockController: ObservableObject {
     }
 
     private func evaluateBackdrop() {
-        // Reduce Transparency asks for the same calm ground wherever the Dock is.
+        // Reduce Transparency asks for the same calm ground wherever the Dock is, and what is left
+        // of the native Dock must not show through either.
         let over = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            || cover != nil
             || WindowOverlapProbe.anyWindowLies(under: glassRectOnScreen())
         if over != isOverWindow { isOverWindow = over }
     }
@@ -1170,7 +1277,11 @@ final class DockController: ObservableObject {
         let center = NSWorkspace.shared.notificationCenter
         workspaceObservers = [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didActivateApplicationNotification].map { name in
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                self?.checkForFullScreenApp()
+                guard let self else { return }
+                self.checkForFullScreenApp()
+                if name == NSWorkspace.didActivateApplicationNotification, self.cover?.isInUse == true {
+                    self.leaveMissionControl()
+                }
             }
         }
         presentationObservation = NSApp.observe(\.currentSystemPresentationOptions) { [weak self] _, _ in
@@ -1196,6 +1307,7 @@ final class DockController: ObservableObject {
     // MARK: - Mouse Input From The Bar
 
     func mouseDown(event: NSEvent, in view: NSView) {
+        cover?.isInUse = true
         endDrag()
         endKeyboard()
         let slot = slot(atScreenPoint: NSEvent.mouseLocation)
@@ -1210,7 +1322,7 @@ final class DockController: ObservableObject {
         pressOrigin = NSEvent.mouseLocation
         pressTarget = slot?.kind
         if let slot, dragSource(for: slot.kind) != nil {
-            heldPanel.prepare(over: currentScreen)
+            heldPanel.prepare(over: currentScreen, level: panel.level)
         }
         hold(.pressed)
         withAnimation(.easeOut(duration: 0.08)) {
@@ -1281,6 +1393,7 @@ final class DockController: ObservableObject {
     func rightMouseDown(event: NSEvent, in view: NSView) {
         // Not in the middle of a press or a drag with the other button.
         guard pressTarget == nil else { return }
+        cover?.isInUse = true
         showContextMenu(for: slot(atScreenPoint: NSEvent.mouseLocation)?.kind, in: view)
     }
 
@@ -1294,11 +1407,14 @@ final class DockController: ObservableObject {
             }
             guard let item = appManager.item(withID: id) else { return }
             appManager.activateOrLaunch(item, modifiers: modifiers)
+            // ⌥ only hides the app: there is nothing to go and see.
+            if !modifiers.contains(.option) { leaveMissionControl() }
         case .trayStack, .folder:
             toggleStack(kind)
         case .trash:
             HapticsManager.shared.confirm()
             files.openTrash()
+            leaveMissionControl()
         }
     }
 
@@ -1951,6 +2067,7 @@ final class DockController: ObservableObject {
             appManager.activateOrLaunch(item)
         }
         closeStrip(animated: true)
+        leaveMissionControl()
     }
 
     private func closeWindow(_ card: WindowCardModel, of strip: WindowStripState) {

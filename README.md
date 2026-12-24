@@ -56,13 +56,17 @@ OrbDock 不做启动器（那是 Raycast 的事），它只管“你手边已经
 
 ## 隐藏与恢复原生 Dock
 
-开启“隐藏原生 macOS Dock”前，OrbDock 会先备份系统原有的 Dock 设置；关闭这个开关或退出 OrbDock 时（默认会自动恢复）会原样还原。如果卸载前忘了关闭，可以在终端手动恢复：
+开启“隐藏原生 macOS Dock”前，OrbDock 会先备份系统原有的 Dock 设置；关闭这个开关或退出 OrbDock 时（默认会自动恢复）会原样还原，切换时不需要重启 Dock。
+
+在调度中心（F3）和 App Exposé 里，macOS 总会把原生 Dock 显示出来。OrbDock 会同时出现并盖住它，所以在那里看到和使用的也是 OrbDock；点开应用后会自动退出调度中心。
+
+如果卸载前忘了关闭，可以在终端手动恢复：
 
 ```bash
-defaults delete com.apple.dock autohide-delay; defaults delete com.apple.dock autohide-time-modifier; defaults delete com.apple.dock tilesize; defaults delete com.apple.dock magnification; defaults write com.apple.dock autohide -bool false; killall Dock
+defaults delete com.apple.dock autohide-delay; defaults delete com.apple.dock autohide-time-modifier; defaults delete com.apple.dock tilesize; defaults delete com.apple.dock magnification; defaults delete com.apple.dock orientation; defaults delete com.apple.dock no-bouncing; defaults write com.apple.dock autohide -bool false; killall Dock
 ```
 
-手动恢复会让 Dock 的图标大小和放大效果回到系统默认值，可以在「系统设置 → 桌面与程序坞」里再调；提示某一项不存在可以忽略。
+手动恢复会让 Dock 的位置、图标大小和放大效果回到系统默认值，可以在「系统设置 → 桌面与程序坞」里再调；提示某一项不存在可以忽略。
 
 ## 从源码编译
 

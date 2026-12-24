@@ -88,6 +88,9 @@ final class DockPopoverController {
     static let shadowMargin: CGFloat = 56
 
     var onClose: (() -> Void)?
+    var level: NSWindow.Level = .orbDockPopover {
+        didSet { open?.panel.level = level }
+    }
 
     /// The panel that is up. One being closed is no longer it: it fades out on its own, even while
     /// the next one is already growing.
@@ -114,7 +117,7 @@ final class DockPopoverController {
         fadeOut()
 
         let frame = windowFrame(for: size, anchor: anchor, edge: edge, visible: screen.visibleFrame)
-        let panel = DockPanel(frame: frame, level: .orbDockPopover)
+        let panel = DockPanel(frame: frame, level: level)
         let presentation = PopoverPresentation(contentSize: size)
         let root = PopoverContainer(presentation: presentation, edge: edge) { content }
 

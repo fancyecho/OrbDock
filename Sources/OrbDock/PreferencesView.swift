@@ -407,9 +407,6 @@ struct PreferencesView: View {
                     permissionHint("角标需要辅助功能权限。", action: accessibility.requestTrust)
                 }
                 Toggle("应用请求注意时弹跳提醒", isOn: $settings.showAttention)
-                if settings.showAttention && !accessibility.isTrusted {
-                    permissionHint("弹跳提醒需要辅助功能权限。", action: accessibility.requestTrust)
-                }
             } header: {
                 Text("窗口与通知")
             } footer: {
@@ -509,7 +506,7 @@ struct PreferencesView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(systemDock.isSystemDockHidden ? "原生 macOS Dock 已隐藏" : "隐藏原生 macOS Dock")
                             .font(.dock(.body, .semibold))
-                        Text("让 OrbDock 完全接替 Dock：推压屏幕边缘时不会再弹出原生 Dock，原生 Dock 的图标也会缩到最小，应用请求注意时不再从屏幕边缘探出大图标。随时可一键还原。")
+                        Text("让 OrbDock 完全接替 Dock：推压屏幕边缘、应用请求注意时都不会再出现原生 Dock；在调度中心（F3）里看到的也是 OrbDock。随时可一键还原。")
                             .font(.dock(.caption))
                             .foregroundColor(.secondary)
                     }
@@ -539,7 +536,7 @@ struct PreferencesView: View {
             } header: {
                 Text("接替原生 Dock")
             } footer: {
-                Text("开启前会自动备份系统原有的 Dock 自动隐藏与延迟设置；关闭或退出时精准还原。")
+                Text("开启前会自动备份系统原有的 Dock 设置（自动隐藏、位置、图标大小等）；关闭或退出时精准还原。")
             }
 
             Section {

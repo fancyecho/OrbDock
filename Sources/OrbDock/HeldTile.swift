@@ -320,8 +320,9 @@ final class HeldTilePanel {
     }
 
     /// Brought in on the press, ahead of any drag, so the tile never waits for its sheet.
-    func prepare(over screen: NSScreen) {
+    func prepare(over screen: NSScreen, level: NSWindow.Level) {
         putAwayWork?.cancel()
+        panel.level = level
         if panel.frame != screen.frame {
             panel.setFrame(screen.frame, display: true)
         }
