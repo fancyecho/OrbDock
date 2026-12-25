@@ -1,6 +1,6 @@
 import AppKit
 
-let app = NSApplication.shared
+let app = OrbDockApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
 app.run()

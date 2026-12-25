@@ -272,33 +272,3 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         })
     }
 }
-
-/// Restarts OrbDock (some privacy grants, like Screen Recording, apply on the next launch).
-enum AppRelauncher {
-    private(set) static var isRelaunching = false
-
-    /// Reopens only after this process has fully exited: opening while the old instance is still
-    /// shutting down would merely re-activate it, and the new launch would never happen.
-    static func relaunch() {
-        isRelaunching = true
-        let script = """
-        for _ in $(seq 1 100); do
-            kill -0 "$1" 2>/dev/null || break
-            sleep 0.1
-        done
-        /usr/bin/open "$0"
-        """
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        // Bundle path and PID are passed as $0 / $1 so they never need shell quoting.
-        process.arguments = ["-c", script, Bundle.main.bundlePath, "\(ProcessInfo.processInfo.processIdentifier)"]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            NSApp.terminate(nil)
-        } catch {
-            isRelaunching = false
-        }
-    }
-}

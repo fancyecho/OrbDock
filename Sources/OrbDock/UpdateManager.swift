@@ -380,9 +380,7 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
             guard let self else { return }
 
             func fail(_ message: String, mountPoint: URL? = nil) {
-                if let mountPoint {
-                    _ = self.runTool("/usr/bin/hdiutil", ["detach", mountPoint.path, "-quiet"])
-                }
+                if let mountPoint { self.detach(mountPoint) }
                 try? FileManager.default.removeItem(at: workDir)
                 DispatchQueue.main.async {
                     self.state = .failed(message: message, release: release)
@@ -428,7 +426,8 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
                     return
                 }
                 mountedDir = mountPoint
-                sourceAppURL = self.findAppBundle(in: mountPoint)
+                // The enumerator holds the image until it is released, and the image can't be detached before.
+                sourceAppURL = autoreleasepool { self.findAppBundle(in: mountPoint) }
             } else {
                 let unzipDir = workDir.appendingPathComponent("unzip")
                 try? FileManager.default.createDirectory(at: unzipDir, withIntermediateDirectories: true)
@@ -447,8 +446,8 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
 
             // Copy to local stageDir so we can detach the DMG cleanly before swapping
             let copyStatus = self.runTool("/usr/bin/ditto", [foundApp.path, stagedAppURL.path])
-            if let mp = mountedDir {
-                _ = self.runTool("/usr/bin/hdiutil", ["detach", mp.path, "-quiet"])
+            if let mountPoint = mountedDir {
+                self.detach(mountPoint)
                 mountedDir = nil
             }
             guard copyStatus == 0 else {
@@ -488,45 +487,10 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
                 return
             }
 
-            // 7) Launch fixed, parameterized swap script (no string interpolation, guaranteed relaunch)
-            let swapScript = """
-            #!/usr/bin/env bash
-            set -euo pipefail
-            STAGED_APP="$1"
-            TARGET_APP="$2"
-            PARENT_PID="$3"
-            WORK_DIR="$4"
-            BACKUP_APP="${TARGET_APP}.bak"
-
-            cleanup_and_relaunch() {
-                if [ ! -d "$TARGET_APP" ] && [ -d "$BACKUP_APP" ]; then
-                    mv "$BACKUP_APP" "$TARGET_APP" || true
-                fi
-                open "$TARGET_APP" || true
-                rm -rf "$WORK_DIR" || true
-            }
-            trap cleanup_and_relaunch EXIT
-
-            for _ in $(seq 1 100); do
-                if ! kill -0 "$PARENT_PID" 2>/dev/null; then
-                    break
-                fi
-                sleep 0.1
-            done
-
-            rm -rf "$BACKUP_APP"
-            mv "$TARGET_APP" "$BACKUP_APP"
-            if ditto "$STAGED_APP" "$TARGET_APP"; then
-                rm -rf "$BACKUP_APP"
-            else
-                mv "$BACKUP_APP" "$TARGET_APP"
-                exit 1
-            fi
-            """
-
+            // 7) Launch the swap script
             let scriptURL = workDir.appendingPathComponent("apply_update.sh")
             do {
-                try swapScript.write(to: scriptURL, atomically: true, encoding: .utf8)
+                try Self.swapScript.write(to: scriptURL, atomically: true, encoding: .utf8)
                 try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
 
                 let process = Process()
@@ -551,6 +515,42 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
             }
         }
     }
+
+    /// Puts the new app (`$1`) in the place of the old one (`$2`) once the old one's process (`$3`) is
+    /// gone, opens whichever is there in the end, and clears away the download (`$4`). Everything comes
+    /// as an argument, so nothing needs quoting.
+    static let swapScript = """
+    #!/usr/bin/env bash
+    set -euo pipefail
+    STAGED_APP="$1"
+    TARGET_APP="$2"
+    PARENT_PID="$3"
+    WORK_DIR="$4"
+    BACKUP_APP="${TARGET_APP}.bak"
+
+    \(AppRelauncher.waitForExit)
+
+    cleanup_and_relaunch() {
+        if [ ! -d "$TARGET_APP" ] && [ -d "$BACKUP_APP" ]; then
+            mv "$BACKUP_APP" "$TARGET_APP" || true
+        fi
+        open "$TARGET_APP" || true
+        rm -rf "$WORK_DIR" || true
+    }
+    trap cleanup_and_relaunch EXIT
+
+    wait_for_exit "$PARENT_PID"
+
+    rm -rf "$BACKUP_APP"
+    mv "$TARGET_APP" "$BACKUP_APP"
+    if ditto "$STAGED_APP" "$TARGET_APP"; then
+        rm -rf "$BACKUP_APP"
+    else
+        rm -rf "$TARGET_APP"
+        mv "$BACKUP_APP" "$TARGET_APP"
+        exit 1
+    fi
+    """
 
     private func findAppBundle(in directory: URL) -> URL? {
         guard let enumerator = FileManager.default.enumerator(
@@ -609,6 +609,13 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
         }) {}
         let digest = hasher.finalize()
         return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// By force if something else is still reading it: it is a read-only copy, done with by now.
+    private func detach(_ mountPoint: URL) {
+        if runTool("/usr/bin/hdiutil", ["detach", mountPoint.path, "-quiet"]) != 0 {
+            runTool("/usr/bin/hdiutil", ["detach", mountPoint.path, "-force", "-quiet"])
+        }
     }
 
     @discardableResult
