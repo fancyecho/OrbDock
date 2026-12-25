@@ -1891,7 +1891,8 @@ final class DockController: ObservableObject {
               let item = appManager.item(withID: id), let pid = item.pid else { return }
         stripToken += 1
         let token = stripToken
-        previews.loadWindows(pid: pid, appName: item.name) { [weak self] snapshot in
+        let isRefresh = windowStrip?.appID == id && windowStrip?.phase == .open
+        previews.loadWindows(pid: pid, appName: item.name, isRefresh: isRefresh) { [weak self] snapshot in
             guard let self, token == self.stripToken, self.isShown else { return }
             self.presentStrip(appID: id, appName: item.name, pid: pid, snapshot: snapshot)
         }
@@ -1899,7 +1900,8 @@ final class DockController: ObservableObject {
 
     private func presentStrip(appID: String, appName: String, pid: pid_t, snapshot: WindowPreviewService.Snapshot) {
         guard !snapshot.cards.isEmpty, let slot = layout.slot(for: .app(appID)) else {
-            if windowStrip?.appID == appID { closeStrip(animated: true) }
+            // Also when the strip still shows the app the pointer came from.
+            closeStrip(animated: true)
             return
         }
         stripWindows = snapshot.axWindows
@@ -2049,7 +2051,7 @@ final class DockController: ObservableObject {
             let minimized = card.location == .minimized
             menu.addItem(ClosureMenuItem(title: minimized ? "取消最小化" : "最小化") { [weak self] in
                 self?.accessibility.setMinimized(window, !minimized)
-                self?.refreshStrip(appID: strip.appID, after: 0.35)
+                self?.refreshStrip(strip) { $0.contains { $0.isSame(as: window) && $0.isMinimized != minimized } }
             })
             menu.addItem(.separator())
             menu.addItem(ClosureMenuItem(title: "关闭窗口") { [weak self] in self?.closeWindow(card, of: strip) })
@@ -2074,13 +2076,21 @@ final class DockController: ObservableObject {
         guard let window = stripWindow(for: card) else { return }
         accessibility.close(window)
         HapticsManager.shared.snap()
-        refreshStrip(appID: strip.appID, after: 0.35)
+        refreshStrip(strip) { !$0.contains { $0.isSame(as: window) } }
     }
 
-    private func refreshStrip(appID: String, after delay: TimeInterval) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, self.windowStrip?.appID == appID else { return }
-            self.openStrip(forAppID: appID)
+    /// Brings the strip up to date once the app has done what it was asked to, which some are slow
+    /// at, or when it evidently won't (it may be asking whether to save first).
+    private func refreshStrip(
+        _ strip: WindowStripState, checks: Int = 20, once isDone: @escaping ([AppWindowInfo]) -> Bool
+    ) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self, self.windowStrip?.appID == strip.appID else { return }
+            if checks > 1, !isDone(self.accessibility.windows(of: strip.pid)) {
+                self.refreshStrip(strip, checks: checks - 1, once: isDone)
+            } else {
+                self.openStrip(forAppID: strip.appID)
+            }
         }
     }
 

@@ -11,6 +11,8 @@ struct AppWindowInfo {
     let isMain: Bool
     /// Global frame with a top-left origin (Quartz coordinates), when the app reports one.
     let frame: CGRect?
+
+    func isSame(as other: AppWindowInfo) -> Bool { CFEqual(element, other.element) }
 }
 
 /// Thin, defensive wrapper around the Accessibility API.

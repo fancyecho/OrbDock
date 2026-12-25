@@ -14,11 +14,11 @@ struct AXWindowSnapshot: Equatable {
     let frame: CGRect?
 }
 
-/// A window as seen through ScreenCaptureKit (includes windows on other Spaces).
+/// A window as seen through ScreenCaptureKit (includes windows on other Spaces, and closed ones).
 struct CaptureWindowSnapshot: Equatable {
     let windowID: CGWindowID
     let title: String?
-    let isOnScreen: Bool
+    let place: WindowPlace
     let frame: CGRect
 }
 
@@ -82,20 +82,28 @@ enum WindowCatalog {
             guard let title = window.title, !title.isEmpty,
                   window.frame.width >= minimumSize.width,
                   window.frame.height >= minimumSize.height else { continue }
-            // With Accessibility, on-screen windows it does not list are palettes or panels.
-            if isAccessibilityAvailable && window.isOnScreen { continue }
+            let location: WindowCardModel.Location
+            switch window.place {
+            case .onScreen, .hiddenWithApp:
+                // Accessibility lists every such window, save for palettes and panels.
+                if isAccessibilityAvailable { continue }
+                location = .current
+            case .minimized: location = .minimized
+            case .otherSpace: location = .otherSpace
+            case .putAway: continue
+            }
             let card = WindowCardModel(
                 id: "sc-\(window.windowID)",
                 windowID: window.windowID,
                 axIndex: nil,
                 title: title,
-                location: window.isOnScreen ? .current : .otherSpace,
+                location: location,
                 aspectRatio: aspectRatio(of: window.frame)
             )
-            if window.isOnScreen {
-                current.append(card)
-            } else {
-                others.append(card)
+            switch location {
+            case .current: current.append(card)
+            case .minimized: minimized.append(card)
+            case .otherSpace: others.append(card)
             }
         }
 
@@ -171,7 +179,10 @@ final class WindowPreviewService: ObservableObject {
 
     /// Delivers the app's windows: immediately from Accessibility, then again once
     /// ScreenCaptureKit has reported windows on other Spaces. Thumbnails stream in afterwards.
-    func loadWindows(pid: pid_t, appName: String, update: @escaping (Snapshot) -> Void) {
+    ///
+    /// When the windows are already showing (`isRefresh`), only the full answer is delivered, so
+    /// those on other Spaces don't drop out and come back.
+    func loadWindows(pid: pid_t, appName: String, isRefresh: Bool = false, update: @escaping (Snapshot) -> Void) {
         captureTask?.cancel()
 
         let axWindows = accessibility.windows(of: pid)
@@ -188,19 +199,34 @@ final class WindowPreviewService: ObservableObject {
         let axAvailable = accessibility.isTrusted
 
         let immediate = WindowCatalog.merge(ax: axSnapshots, isAccessibilityAvailable: axAvailable, capture: [], appName: appName)
-        if !immediate.isEmpty || !refreshAuthorization() {
+        let canCapture = refreshAuthorization()
+        if !canCapture || (!immediate.isEmpty && !isRefresh) {
             update(Snapshot(cards: immediate, axWindows: axWindows))
         }
-        guard isCaptureAuthorized else { return }
+        guard canCapture else { return }
 
         captureTask = Task { [weak self] in
-            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
-                  !Task.isCancelled else { return }
+            let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            guard !Task.isCancelled else { return }
+            guard let content else {
+                guard isRefresh else { return }
+                await MainActor.run {
+                    guard !Task.isCancelled else { return }
+                    update(Snapshot(cards: immediate, axWindows: axWindows))
+                }
+                return
+            }
             let appWindows = content.windows.filter {
                 $0.owningApplication?.processID == pid && $0.windowLayer == 0
             }
+            let records = await MainActor.run { WindowRecords.of(appWindows.map(\.windowID)) }
             let captureSnapshots = appWindows.map {
-                CaptureWindowSnapshot(windowID: $0.windowID, title: $0.title, isOnScreen: $0.isOnScreen, frame: $0.frame)
+                CaptureWindowSnapshot(
+                    windowID: $0.windowID,
+                    title: $0.title,
+                    place: WindowPlace(isOnScreen: $0.isOnScreen, record: records[$0.windowID]),
+                    frame: $0.frame
+                )
             }
             let cards = WindowCatalog.merge(
                 ax: axSnapshots,

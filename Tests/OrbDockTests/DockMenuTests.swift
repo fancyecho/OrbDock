@@ -16,7 +16,7 @@ final class DockMenuTests: XCTestCase {
 
     private func menu(_ windows: [AppWindowInfo]?) -> NSMenu {
         let menu = NSMenu()
-        DockMenus.addWindows(windows, to: menu, onChoose: { _ in }, onRequestAccess: {})
+        DockMenus.addWindows(windows, of: "Safari", to: menu, onChoose: { _ in }, onRequestAccess: {})
         return menu
     }
 
@@ -50,25 +50,45 @@ final class DockMenuTests: XCTestCase {
         XCTAssertTrue(fitted.allSatisfy { $0 == "👨‍👩‍👧‍👦" || $0 == "…" })
     }
 
-    func testWindowsLeadTheMenuWithTheMainOneMarked() {
-        let menu = menu([window("甲", main: true), window("乙", minimized: true), window("")])
-        XCTAssertEqual(menu.items.map(\.title), ["甲", "乙（已最小化）", "未命名窗口", ""])
-        XCTAssertEqual(menu.items.map(\.state), [.on, .off, .off, .off])
-        XCTAssertTrue(menu.items[3].isSeparatorItem)
-        XCTAssertNil(menu.items[0].toolTip)
+    /// The rows of the menu's "窗口" submenu.
+    private func rows(_ windows: [AppWindowInfo]?) -> [NSMenuItem] {
+        menu(windows).items.first?.submenu?.items ?? []
+    }
+
+    func testWindowsAreListedWithTheMainOneMarked() {
+        let rows = rows([window("甲", main: true), window("乙", minimized: true), window("")])
+        XCTAssertEqual(rows.map(\.title), ["甲", "乙（已最小化）", "未命名窗口"])
+        XCTAssertEqual(rows.map(\.state), [.on, .off, .off])
+        XCTAssertNil(rows[0].toolTip)
     }
 
     func testACutTitleCanBeReadInFull() {
         let title = String(repeating: "很长的标题", count: 20)
-        XCTAssertEqual(menu([window(title)]).items[0].toolTip, title)
+        XCTAssertEqual(rows([window(title), window("")])[0].toolTip, title)
     }
 
-    func testNoMenuIsWiderThanItsLongestAllowedName() {
+    func testAnAppsNameIsLeftOffItsWindows() {
+        XCTAssertEqual(rows([window("起始页 — Safari"), window("")])[0].title, "起始页")
+        XCTAssertEqual(DockMenus.withoutAppName("收件箱 - google chrome", appName: "Google Chrome"), "收件箱")
+        XCTAssertEqual(DockMenus.withoutAppName("Safari", appName: "Safari"), "Safari")
+        XCTAssertEqual(DockMenus.withoutAppName(" - Safari", appName: "Safari"), " - Safari")
+        XCTAssertEqual(DockMenus.withoutAppName("如何使用 Safari", appName: "Safari"), "如何使用 Safari")
+    }
+
+    func testOneWindowNeedsNoList() {
+        XCTAssertTrue(menu([]).items.isEmpty)
+        XCTAssertTrue(menu([window("甲", main: true)]).items.isEmpty)
+    }
+
+    func testTheMenuIsAsWideWhateverItsWindowsAreCalled() {
+        let short = menu([window("甲"), window("乙")])
+        let long = menu([window(String(repeating: "Ww", count: 200), main: true), window("乙")])
+        XCTAssertEqual(long.items.map(\.title), ["窗口"])
+        XCTAssertEqual(long.size.width, short.size.width)
+        XCTAssertEqual(menu(nil).size.width, short.size.width, "nor whether OrbDock may see them")
+        XCTAssertEqual(rows(nil).map(\.title), ["授权以列出窗口…"])
         // The room a menu keeps beside its titles: margins, a check mark, a submenu's arrow.
         let margins: CGFloat = 80
-        let widest = menu([window(String(repeating: "Ww", count: 200), main: true)]).size.width
-        XCTAssertLessThan(widest, DockMenus.maxTitleWidth + margins)
-        XCTAssertLessThan(menu(nil).size.width, 200, "asking for access is no wider than any command")
-        XCTAssertTrue(menu([]).items.isEmpty)
+        XCTAssertLessThan(long.items[0].submenu?.size.width ?? .infinity, DockMenus.maxTitleWidth + margins)
     }
 }

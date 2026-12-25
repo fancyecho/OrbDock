@@ -31,7 +31,7 @@ enum DockMenus {
 
         if item.isRunning, let pid = item.pid, !item.isBackgroundOnly {
             addWindows(
-                ax.refreshTrust() ? ax.windows(of: pid) : nil, to: menu,
+                ax.refreshTrust() ? ax.windows(of: pid) : nil, of: item.name, to: menu,
                 onChoose: { ax.focus($0, pid: pid) }, onRequestAccess: ax.requestTrust
             )
         }
@@ -61,26 +61,41 @@ enum DockMenus {
         return menu
     }
 
-    /// An app's windows, at the top of its menu. `windows` is nil when OrbDock isn't allowed to see
-    /// them; the menu then offers to change that.
+    /// An app's windows, in a submenu: titles can be any length, and among the commands the longest
+    /// one would set the width of them all. A single window needs no list, as a click on the icon
+    /// brings it up. `windows` is nil when OrbDock isn't allowed to see them; the submenu then offers
+    /// to change that.
     static func addWindows(
-        _ windows: [AppWindowInfo]?, to menu: NSMenu,
+        _ windows: [AppWindowInfo]?, of appName: String, to menu: NSMenu,
         onChoose: @escaping (AppWindowInfo) -> Void, onRequestAccess: @escaping () -> Void
     ) {
-        guard let windows else {
-            menu.addItem(ClosureMenuItem(title: "授权以列出窗口…", callback: onRequestAccess))
-            menu.addItem(.separator())
-            return
+        if let windows, windows.count < 2 { return }
+        let list = NSMenu()
+        if let windows {
+            for window in windows {
+                let suffix = window.isMinimized ? "（已最小化）" : ""
+                let title = window.title.isEmpty ? "未命名窗口" : withoutAppName(window.title, appName: appName)
+                let entry = ClosureMenuItem(title: fitted(title, suffix: suffix)) { onChoose(window) }
+                if entry.title != title + suffix { entry.toolTip = title }
+                entry.state = window.isMain && !window.isMinimized ? .on : .off
+                list.addItem(entry)
+            }
+        } else {
+            list.addItem(ClosureMenuItem(title: "授权以列出窗口…", callback: onRequestAccess))
         }
-        for window in windows {
-            let suffix = window.isMinimized ? "（已最小化）" : ""
-            let title = window.title.isEmpty ? "未命名窗口" : window.title
-            let entry = ClosureMenuItem(title: fitted(title, suffix: suffix)) { onChoose(window) }
-            if entry.title != title + suffix { entry.toolTip = title }
-            entry.state = window.isMain && !window.isMinimized ? .on : .off
-            menu.addItem(entry)
+        let item = NSMenuItem(title: "窗口", action: nil, keyEquivalent: "")
+        item.submenu = list
+        menu.addItem(item)
+    }
+
+    /// Many apps end their windows' titles with their own name, which this menu has no need of.
+    static func withoutAppName(_ title: String, appName: String) -> String {
+        for dash in ["—", "–", "-", "|", "·"] {
+            let ending = " \(dash) \(appName)"
+            guard title.count > ending.count, title.lowercased().hasSuffix(ending.lowercased()) else { continue }
+            return String(title.dropLast(ending.count))
         }
-        if !windows.isEmpty { menu.addItem(.separator()) }
+        return title
     }
 
     // MARK: OrbDock Itself
@@ -207,8 +222,7 @@ enum DockMenus {
 
     // MARK: Helpers
 
-    /// The menus stay about as wide as their own short commands. Only names from elsewhere, like a
-    /// browser window's title, can be longer than this, and they are cut to it.
+    /// Names from elsewhere, like a browser window's title, are cut to this.
     static let maxTitleWidth: CGFloat = 200
 
     /// `title` on one line of a menu, with what doesn't fit taken out of its middle: a name says the

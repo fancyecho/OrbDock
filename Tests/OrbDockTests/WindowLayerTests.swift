@@ -1,4 +1,4 @@
-import CoreGraphics
+import AppKit
 import XCTest
 @testable import OrbDock
 
@@ -17,10 +17,10 @@ final class WindowCatalogTests: XCTestCase {
     private func sc(
         _ id: CGWindowID,
         title: String? = "Doc",
-        onScreen: Bool = true,
+        place: WindowPlace = .onScreen,
         frame: CGRect = CGRect(x: 0, y: 0, width: 800, height: 500)
     ) -> CaptureWindowSnapshot {
-        CaptureWindowSnapshot(windowID: id, title: title, isOnScreen: onScreen, frame: frame)
+        CaptureWindowSnapshot(windowID: id, title: title, place: place, frame: frame)
     }
 
     func testMainWindowLeadsThenOtherWindowsThenMinimized() {
@@ -43,7 +43,7 @@ final class WindowCatalogTests: XCTestCase {
         let cards = WindowCatalog.merge(
             ax: [ax(0, id: 10, title: "Here")],
             isAccessibilityAvailable: true,
-            capture: [sc(10, title: "Here"), sc(11, title: "Elsewhere", onScreen: false)],
+            capture: [sc(10, title: "Here"), sc(11, title: "Elsewhere", place: .otherSpace)],
             appName: "App"
         )
         XCTAssertEqual(cards.count, 2)
@@ -80,11 +80,38 @@ final class WindowCatalogTests: XCTestCase {
         let cards = WindowCatalog.merge(
             ax: [],
             isAccessibilityAvailable: false,
-            capture: [sc(1, title: "Visible"), sc(2, title: "Away", onScreen: false), sc(3, title: nil)],
+            capture: [sc(1, title: "Visible"), sc(2, title: "Away", place: .otherSpace), sc(3, title: nil)],
             appName: "App"
         )
         XCTAssertEqual(cards.map(\.title), ["Visible", "Away"])
         XCTAssertEqual(cards.map(\.location), [.current, .otherSpace])
+    }
+
+    func testClosedWindowsAnAppHoldsOnToAreLeftOut() {
+        let capture = [sc(1, title: "Main"), sc(2, title: "undefined", place: .putAway)]
+        let withAccessibility = WindowCatalog.merge(
+            ax: [ax(0, id: 1, title: "Main")], isAccessibilityAvailable: true, capture: capture, appName: "App"
+        )
+        XCTAssertEqual(withAccessibility.map(\.title), ["Main"])
+        let without = WindowCatalog.merge(ax: [], isAccessibilityAvailable: false, capture: capture, appName: "App")
+        XCTAssertEqual(without.map(\.title), ["Main"])
+    }
+
+    func testAnAppWhoseWindowsAreAllClosedHasNoCards() {
+        let cards = WindowCatalog.merge(
+            ax: [], isAccessibilityAvailable: true,
+            capture: [sc(1, title: "Main", place: .putAway), sc(2, title: "undefined", place: .putAway)], appName: "App"
+        )
+        XCTAssertTrue(cards.isEmpty)
+    }
+
+    func testWithoutAccessibilityMinimizedAndHiddenWindowsAreNotOnOtherSpaces() {
+        let cards = WindowCatalog.merge(
+            ax: [], isAccessibilityAvailable: false,
+            capture: [sc(1, title: "Small", place: .minimized), sc(2, title: "Hidden", place: .hiddenWithApp)], appName: "App"
+        )
+        XCTAssertEqual(cards.map(\.title), ["Hidden", "Small"])
+        XCTAssertEqual(cards.map(\.location), [.current, .minimized])
     }
 
     func testTinyAndUntitledCaptureWindowsAreIgnored() {
@@ -112,6 +139,53 @@ final class WindowCatalogTests: XCTestCase {
     func testAspectRatio() {
         XCTAssertEqual(WindowCatalog.aspectRatio(of: CGRect(x: 0, y: 0, width: 1600, height: 1000)), 1.6, accuracy: 0.0001)
         XCTAssertEqual(WindowCatalog.aspectRatio(of: nil), WindowCatalog.defaultAspectRatio)
+    }
+}
+
+/// The records are ones read on macOS 27 from windows in each of these states.
+final class WindowPlaceTests: XCTestCase {
+    private func place(_ attributes: UInt64, _ tags: UInt64, isOnScreen: Bool = false) -> WindowPlace {
+        WindowPlace(isOnScreen: isOnScreen, record: WindowRecord(attributes: attributes, tags: tags))
+    }
+
+    func testOpenWindows() {
+        XCTAssertEqual(place(3, 0x2001_0048_2001, isOnScreen: true), .onScreen)
+        XCTAssertEqual(place(3, 0x2001_0048_2001), .otherSpace)
+    }
+
+    func testMinimizedAndHiddenWindows() {
+        XCTAssertEqual(place(1, 0x1000_2001_0048_0001), .minimized)
+        XCTAssertEqual(place(1, 0x2081_0048_0001), .hiddenWithApp)
+    }
+
+    func testClosedWindowsAreNowhere() {
+        XCTAssertEqual(place(1, 0x2001_0048_0001), .putAway)
+        XCTAssertEqual(place(1, 0x1_0048_0401), .putAway, "an Electron app's window after its close button")
+    }
+
+    func testAWindowWithoutARecordIsNotSaidToBeElsewhere() {
+        XCTAssertEqual(WindowPlace(isOnScreen: false, record: nil), .putAway)
+        XCTAssertEqual(WindowPlace(isOnScreen: true, record: nil), .onScreen)
+    }
+
+    @MainActor func testTheRecordsOfRealWindows() throws {
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 200, height: 120), styleMask: .titled, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.orderFrontRegardless()
+        defer { window.close() }
+        let id = CGWindowID(window.windowNumber)
+        try XCTSkipUnless(WindowRecords.of([id])[id] != nil, "no window server here")
+        func becomes(orderedIn: Bool) -> Bool {
+            for _ in 0..<40 where WindowRecords.of([id])[id]?.isOrderedIn != orderedIn {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+            return WindowRecords.of([id])[id]?.isOrderedIn == orderedIn
+        }
+        XCTAssertTrue(becomes(orderedIn: true))
+        window.orderOut(nil)
+        XCTAssertTrue(becomes(orderedIn: false))
+        XCTAssertTrue(WindowRecords.of([]).isEmpty)
     }
 }
 
