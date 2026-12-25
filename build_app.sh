@@ -17,9 +17,19 @@ BUILD_NUMBER="$(( ${VER_MAJOR:-1} * 10000 + ${VER_MINOR:-0} * 100 + ${VER_PATCH:
 
 echo "Building ${APP_NAME} v${APP_VERSION} (build ${BUILD_NUMBER}, release)..."
 cd "${PROJECT_DIR}"
-swift build -c release
 
-BIN_PATH="$(swift build -c release --show-bin-path)/${APP_NAME}"
+# SwiftPM records the oldest macOS the app runs on as the SDK it was built with, too. macOS goes by
+# that record, and gives the app the controls of that older system. Tell it the SDK really used.
+MIN_MACOS="14.0"
+MACOS_SDK="$(xcrun --sdk macosx --show-sdk-version)"
+LINK_FLAGS=(-Xlinker -platform_version -Xlinker macos -Xlinker "${MIN_MACOS}" -Xlinker "${MACOS_SDK}")
+swift build -c release "${LINK_FLAGS[@]}"
+
+BIN_PATH="$(swift build -c release "${LINK_FLAGS[@]}" --show-bin-path)/${APP_NAME}"
+if ! xcrun vtool -show-build "${BIN_PATH}" | grep -qE "sdk ${MACOS_SDK//./\\.}$"; then
+    echo "error: ${APP_NAME} is not marked as built with the macOS ${MACOS_SDK} SDK." >&2
+    exit 1
+fi
 
 echo "Generating AppIcon.icns..."
 rm -rf "${ICONSET_DIR}"
@@ -97,7 +107,7 @@ ${ICON_NAME_PLIST}
     <key>CFBundleVersion</key>
     <string>${BUILD_NUMBER}</string>
     <key>LSMinimumSystemVersion</key>
-    <string>14.0</string>
+    <string>${MIN_MACOS}</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
