@@ -239,7 +239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         visibility.submenu = visibilityMenu
         menu.addItem(visibility)
 
-        let hideDockItem = ClosureMenuItem(title: "隐藏原生 macOS Dock") { [weak self] in
+        let hideDockItem = ClosureMenuItem(title: "隐藏原生 Dock") { [weak self] in
             guard let self else { return }
             self.systemDock.setSystemDockHidden(!self.systemDock.isSystemDockHidden)
         }

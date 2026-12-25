@@ -52,11 +52,11 @@ OrbDock 不做启动器（那是 Raycast 的事），它只管“你手边已经
    ```bash
    xattr -dr com.apple.quarantine /Applications/OrbDock.app
    ```
-4. 在菜单栏的 OrbDock 图标里勾选“隐藏原生 macOS Dock”，让 OrbDock 完全接替。
+4. 在菜单栏的 OrbDock 图标里勾选“隐藏原生 Dock”，让 OrbDock 完全接替。
 
 ## 隐藏与恢复原生 Dock
 
-开启“隐藏原生 macOS Dock”前，OrbDock 会先备份系统原有的 Dock 设置；关闭这个开关或退出 OrbDock 时（默认会自动恢复）会原样还原，切换时不需要重启 Dock。
+开启“隐藏原生 Dock”前，OrbDock 会先备份系统原有的 Dock 设置；关闭这个开关或退出 OrbDock 时（默认会自动恢复）会原样还原，切换时不需要重启 Dock。
 
 在调度中心（F3）和 App Exposé 里，macOS 总会把原生 Dock 显示出来。OrbDock 会同时出现并盖住它，所以在那里看到和使用的也是 OrbDock；点开应用后会自动退出调度中心。
 

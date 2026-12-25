@@ -30,24 +30,10 @@ enum DockMenus {
         let ax = controller.accessibility
 
         if item.isRunning, let pid = item.pid, !item.isBackgroundOnly {
-            if ax.refreshTrust() {
-                let windows = ax.windows(of: pid)
-                for window in windows {
-                    var title = window.title.isEmpty ? "未命名窗口" : window.title
-                    if window.isMinimized { title += "（已最小化）" }
-                    let entry = ClosureMenuItem(title: title) {
-                        ax.focus(window, pid: pid)
-                    }
-                    entry.state = window.isMain && !window.isMinimized ? .on : .off
-                    menu.addItem(entry)
-                }
-                if !windows.isEmpty { menu.addItem(.separator()) }
-            } else {
-                menu.addItem(ClosureMenuItem(title: "显示窗口列表…（需要辅助功能权限）") {
-                    ax.requestTrust()
-                })
-                menu.addItem(.separator())
-            }
+            addWindows(
+                ax.refreshTrust() ? ax.windows(of: pid) : nil, to: menu,
+                onChoose: { ax.focus($0, pid: pid) }, onRequestAccess: ax.requestTrust
+            )
         }
 
         let options = NSMenuItem(title: "选项", action: nil, keyEquivalent: "")
@@ -75,6 +61,28 @@ enum DockMenus {
         return menu
     }
 
+    /// An app's windows, at the top of its menu. `windows` is nil when OrbDock isn't allowed to see
+    /// them; the menu then offers to change that.
+    static func addWindows(
+        _ windows: [AppWindowInfo]?, to menu: NSMenu,
+        onChoose: @escaping (AppWindowInfo) -> Void, onRequestAccess: @escaping () -> Void
+    ) {
+        guard let windows else {
+            menu.addItem(ClosureMenuItem(title: "授权以列出窗口…", callback: onRequestAccess))
+            menu.addItem(.separator())
+            return
+        }
+        for window in windows {
+            let suffix = window.isMinimized ? "（已最小化）" : ""
+            let title = window.title.isEmpty ? "未命名窗口" : window.title
+            let entry = ClosureMenuItem(title: fitted(title, suffix: suffix)) { onChoose(window) }
+            if entry.title != title + suffix { entry.toolTip = title }
+            entry.state = window.isMain && !window.isMinimized ? .on : .off
+            menu.addItem(entry)
+        }
+        if !windows.isEmpty { menu.addItem(.separator()) }
+    }
+
     // MARK: OrbDock Itself
 
     /// OrbDock's own tile (shown while its window is open). Kept free of Accessibility calls,
@@ -91,9 +99,9 @@ enum DockMenus {
     static func trayStackMenu(controller: DockController) -> NSMenu {
         let menu = NSMenu(title: "菜单栏应用")
         menu.addItem(ClosureMenuItem(title: "打开托盘") { controller.toggleStack(.trayStack) })
-        menu.addItem(ClosureMenuItem(title: "管理托盘中隐藏的应用…") { controller.openPreferences(tab: .content) })
+        menu.addItem(ClosureMenuItem(title: "管理隐藏的应用…") { controller.openPreferences(tab: .content) })
         menu.addItem(.separator())
-        menu.addItem(ClosureMenuItem(title: "在 Dock 中隐藏托盘") { controller.settings.showTray = false })
+        menu.addItem(ClosureMenuItem(title: "隐藏托盘") { controller.settings.showTray = false })
         return menu
     }
 
@@ -105,7 +113,7 @@ enum DockMenus {
         let name = FileManager.default.displayName(atPath: path)
         let menu = NSMenu(title: name)
 
-        menu.addItem(ClosureMenuItem(title: "打开“\(name)”") { files.openFolder(path) })
+        menu.addItem(ClosureMenuItem(title: "打开") { files.openFolder(path) })
         menu.addItem(ClosureMenuItem(title: "在访达中显示") {
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
         })
@@ -149,7 +157,7 @@ enum DockMenus {
         menu.addItem(ClosureMenuItem(title: "打开废纸篓") { controller.files.openTrash() })
         menu.addItem(ClosureMenuItem(title: "清倒废纸篓…") { controller.confirmEmptyTrash() })
         menu.addItem(.separator())
-        menu.addItem(ClosureMenuItem(title: "在 Dock 中隐藏废纸篓") { controller.settings.showTrash = false })
+        menu.addItem(ClosureMenuItem(title: "隐藏废纸篓") { controller.settings.showTrash = false })
         return menu
     }
 
@@ -185,19 +193,45 @@ enum DockMenus {
 
         menu.addItem(.separator())
         let systemDock = controller.systemDock
-        let nativeDock = ClosureMenuItem(title: "隐藏原生 macOS Dock") {
+        let nativeDock = ClosureMenuItem(title: "隐藏原生 Dock") {
             systemDock.setSystemDockHidden(!systemDock.isSystemDockHidden)
         }
         nativeDock.state = systemDock.isSystemDockHidden ? .on : .off
         menu.addItem(nativeDock)
 
         menu.addItem(.separator())
-        menu.addItem(ClosureMenuItem(title: "添加应用到 Dock…") { controller.appManager.promptAndPinApp() })
-        menu.addItem(ClosureMenuItem(title: "OrbDock 偏好设置…") { controller.openPreferences() })
+        menu.addItem(ClosureMenuItem(title: "添加应用…") { controller.appManager.promptAndPinApp() })
+        menu.addItem(ClosureMenuItem(title: "偏好设置…") { controller.openPreferences() })
         return menu
     }
 
     // MARK: Helpers
+
+    /// The menus stay about as wide as their own short commands. Only names from elsewhere, like a
+    /// browser window's title, can be longer than this, and they are cut to it.
+    static let maxTitleWidth: CGFloat = 200
+
+    /// `title` on one line of a menu, with what doesn't fit taken out of its middle: a name says the
+    /// most at its start, and what tells two alike apart is often at the end.
+    static func fitted(_ title: String, suffix: String = "", width: CGFloat = maxTitleWidth) -> String {
+        let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.menuFont(ofSize: 0)]
+        func fits(_ text: String) -> Bool { (text as NSString).size(withAttributes: attributes).width <= width }
+
+        let line = title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !fits(line + suffix) else { return line + suffix }
+        func shortened(to count: Int) -> String {
+            let tail = count / 3
+            let start = line.prefix(count - tail).trimmingCharacters(in: .whitespaces)
+            return start + "…" + line.suffix(tail).trimmingCharacters(in: .whitespaces) + suffix
+        }
+        // The most characters that fit, found by halving.
+        var (kept, tooMany) = (1, line.count)
+        while tooMany - kept > 1 {
+            let middle = (kept + tooMany) / 2
+            if fits(shortened(to: middle)) { kept = middle } else { tooMany = middle }
+        }
+        return shortened(to: kept)
+    }
 
     /// The size a menu opens at. `NSMenu.size` also makes room for alternates ("强制退出"), hidden or
     /// not, though they only ever stand in for another row; so this measures one without them.
