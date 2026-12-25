@@ -98,6 +98,13 @@ final class SystemDockBackupTests: XCTestCase {
         )
     }
 
+    func testABackupThatLacksValuesNeverPassesOffOrbDocksOwn() {
+        let old = SystemDockManager.DockBackup(
+            hadAutohide: true, autohideValue: true, hadDelay: true, delayValue: 0.2, hadModifier: false, modifierValue: 0.5
+        )
+        XCTAssertEqual(SystemDockManager.original(from: old, live: hiddenByOrbDock), Live(autohide: true, delay: 0.2))
+    }
+
     func testTheHiddenDockBelongsOnOrbDocksEdge() {
         XCTAssertTrue(hiddenByOrbDock.isFullyTakenOver(edge: .left))
         XCTAssertFalse(hiddenByOrbDock.isFullyTakenOver(edge: .bottom), "OrbDock couldn't cover it there")

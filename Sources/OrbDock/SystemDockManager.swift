@@ -231,8 +231,10 @@ final class SystemDockManager: ObservableObject {
 
     /// The Dock as it was before OrbDock, going by what is in place now when there is no backup.
     static func original(from backup: DockBackup?, live: LiveDockValues) -> LiveDockValues {
+        // What the backup says nothing of is as it is now, except for what OrbDock itself put there.
+        let genuine = genuine(live)
         guard let backup else {
-            var values = genuine(live)
+            var values = genuine
             // Whoever asks to have the Dock back wants to see it.
             values.autohide = false
             values.delay = nil
@@ -243,10 +245,10 @@ final class SystemDockManager: ObservableObject {
             autohide: backup.hadAutohide ? backup.autohideValue : nil,
             delay: backup.hadDelay ? backup.delayValue : nil,
             modifier: backup.hadModifier ? backup.modifierValue : nil,
-            tileSize: backup.tileSize.map(\.live) ?? live.tileSize,
-            magnification: backup.magnification.map(\.live) ?? live.magnification,
-            orientation: backup.orientation.map(\.live) ?? live.orientation,
-            noBouncing: backup.noBouncing.map(\.live) ?? live.noBouncing
+            tileSize: backup.tileSize.map(\.live) ?? genuine.tileSize,
+            magnification: backup.magnification.map(\.live) ?? genuine.magnification,
+            orientation: backup.orientation.map(\.live) ?? genuine.orientation,
+            noBouncing: backup.noBouncing.map(\.live) ?? genuine.noBouncing
         )
     }
 
