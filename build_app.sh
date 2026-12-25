@@ -120,7 +120,9 @@ ${ICON_NAME_PLIST}
 </plist>
 EOF
 
-# Sign bundle cleanly: defaults to ad-hoc ("-"), or honors SIGN_IDENTITY="Developer ID Application: ..."
+# Sign the bundle. macOS remembers the permissions an app is granted by the certificate it is signed
+# with (see docs/signing.md); SIGN_IDENTITY names one, or gives its SHA-1. The default, "-", is an
+# ad-hoc signature: fine for trying things out, but every build is a new app to macOS.
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 ENTITLEMENTS="${PROJECT_DIR}/OrbDock.entitlements"
 if [ "${SIGN_IDENTITY}" = "-" ]; then
@@ -131,3 +133,6 @@ fi
 codesign --verify --deep --strict "${APP_BUNDLE}"
 
 echo "Built successfully: ${APP_BUNDLE} (v${APP_VERSION})"
+if [ "${SIGN_IDENTITY}" = "-" ]; then
+    echo "warning: ad-hoc signature. The permissions granted to this build end with the next one; don't release it." >&2
+fi

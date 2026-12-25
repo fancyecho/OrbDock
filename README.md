@@ -44,14 +44,25 @@ OrbDock 不做启动器（那是 Raycast 的事），它只管“你手边已经
 | 文件夹（下载、文稿、桌面等） | 显示对应的文件夹堆栈 | 该堆栈为空 |
 | 自动化（访达） | 清倒废纸篓 | 无法从 Dock 清倒废纸篓 |
 
+### 更新之后的授权
+
+1.4.4 及更早的版本没有用固定的证书签名，在 macOS 看来每个版本都是一个新应用。从它们更新上来时，需要最后重新授权一次；此后的更新会保留授权。
+
+如果「系统设置 → 隐私与安全性」的列表里 OrbDock 已经打开却不起作用，那是旧版本留下的记录：选中它，点“−”移除，再从 OrbDock 里重新授权。也可以在终端清除旧记录：
+
+```bash
+tccutil reset Accessibility com.orbdock.app; tccutil reset ScreenCapture com.orbdock.app
+```
+
 ## 安装
 
 1. 前往 [Releases](https://github.com/fancyecho/OrbDock/releases) 下载最新的 `OrbDock-x.x.x.dmg`。
 2. 打开 DMG，把 `OrbDock.app` 拖进“应用程序”文件夹，然后启动。
-3. 如果首次打开时提示“来自身份不明的开发者”，可以在「系统设置 → 隐私与安全性」中允许打开，或者执行：
+3. OrbDock 没有经过苹果公证，首次打开时 macOS 会提示无法验证开发者。确认是从上面的 Releases 下载的之后，可以在「系统设置 → 隐私与安全性」中允许打开，或者执行：
    ```bash
    xattr -dr com.apple.quarantine /Applications/OrbDock.app
    ```
+   应用内更新不会再出现这个提示。
 4. 在菜单栏的 OrbDock 图标里勾选“隐藏原生 Dock”，让 OrbDock 完全接替。
 
 ## 隐藏与恢复原生 Dock
@@ -78,15 +89,17 @@ defaults delete com.apple.dock autohide-delay; defaults delete com.apple.dock au
 # 运行单元测试
 swift test
 
-# 编译并生成 OrbDock.app（默认 ad-hoc 签名）
+# 编译并生成 OrbDock.app（默认临时签名，每次重新编译后都要重新授权）
 ./build_app.sh
 
-# 用开发者证书签名：重新编译后辅助功能等授权不会失效
-SIGN_IDENTITY="Apple Development: …" ./build_app.sh
+# 用自己的证书签名：重新编译后辅助功能等授权不会失效
+SIGN_IDENTITY="证书名称" ./build_app.sh
 
-# 打包发布用 DMG（输出到 dist/）
+# 打包发布用 DMG（输出到 dist/），必须用固定的发布证书签名
 ./scripts/build_dmg.sh
 ```
+
+发布证书的创建、备份和使用见 [docs/signing.md](docs/signing.md)。
 
 ## License
 

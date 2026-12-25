@@ -7,3 +7,6 @@ dist/
 *.xcodeproj/
 *.xcworkspace/
 DerivedData/
+*.p12
+*.pem
+*.key

@@ -118,7 +118,7 @@ enum UpdateState: Equatable {
 
 /// Native GitHub Releases self-updater for OrbDock (`fancyecho/OrbDock`).
 /// Checks latest GitHub Release, verifies downloaded archives (HTTP status, file size,
-/// optional SHA-256 checksum, bundle ID, version, and code signature) BEFORE terminating,
+/// optional SHA-256 checksum, bundle ID, version, code signature, and signer) BEFORE terminating,
 /// then safely swaps & relaunches using a parameterized script with rollback protection.
 final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegate {
     static let shared = UpdateManager()
@@ -482,7 +482,13 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
                 return
             }
 
-            // 6) Launch fixed, parameterized swap script (no string interpolation, guaranteed relaunch)
+            // 6) Verify it is signed by whoever signed this app
+            guard UpdateSignature.isUpdate(at: stagedAppURL, signedLikeAppAt: currentAppURL) else {
+                fail("更新包和当前版本不是用同一张证书签名的，已中止安装。请到 GitHub 确认后手动下载。")
+                return
+            }
+
+            // 7) Launch fixed, parameterized swap script (no string interpolation, guaranteed relaunch)
             let swapScript = """
             #!/usr/bin/env bash
             set -euo pipefail

@@ -23,7 +23,8 @@ let package = Package(
         .testTarget(
             name: "OrbDockTests",
             dependencies: ["OrbDock"],
-            path: "Tests/OrbDockTests"
+            path: "Tests/OrbDockTests",
+            exclude: ["Fixtures"]
         )
     ]
 )
