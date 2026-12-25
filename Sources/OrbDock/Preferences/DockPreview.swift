@@ -1,8 +1,7 @@
 import AppKit
-import ImageIO
 import SwiftUI
 
-/// A live miniature of the Dock on your own desktop picture, at the top of the Appearance tab.
+/// A live Dock on your own desktop picture, across the top of the Appearance page.
 ///
 /// It is drawn with the real tiles, glass and reflection, so every appearance setting shows
 /// here the moment it changes — and it responds like the Dock: hover to magnify, click an icon
@@ -11,25 +10,20 @@ struct DockPreview: View {
     @ObservedObject var settings: OrbDockSettings
     @ObservedObject var appManager: AppManager
 
+    /// Space at the top that the window's toolbar covers.
+    let topInset: CGFloat
+
     @State private var pointer: CGFloat?
     @State private var pressedID: String?
-    @State private var wallpaper: NSImage?
 
-    init(settings: OrbDockSettings, appManager: AppManager, pointer: CGFloat? = nil) {
-        self.settings = settings
-        self.appManager = appManager
-        _pointer = State(initialValue: pointer)
-    }
-
-    private static let cornerRadius: CGFloat = 14
-    private static let maxTiles = 7
+    private static let maxTiles = 9
 
     var body: some View {
         GeometryReader { geometry in
             let layout = previewLayout(in: geometry.size)
             let bar = barFrame(layout: layout, in: geometry.size)
             ZStack(alignment: .topLeading) {
-                backdrop
+                DesktopBackdrop()
                 previewBar(layout: layout)
                     .frame(width: layout.size.width, height: layout.size.height)
                     .position(x: bar.midX, y: bar.midY)
@@ -48,32 +42,15 @@ struct DockPreview: View {
                 press(at: location, layout: layout, bar: bar)
             }
         }
-        .frame(height: Self.height(edge: settings.dockEdge, iconSize: settings.iconSize, magnification: settings.effectiveMagnification))
-        .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5)
-        )
-        .task { wallpaper = await DesktopPicture.load(maxPixel: 1400) }
+        .animation(DockMotion.settle, value: settings.dockEdge)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Dock 外观预览")
     }
 
-    /// Tall enough for the bar, its magnified icons and a little sky; beside the screen, for a
-    /// few icons one above the other.
-    static func height(edge: DockEdge, iconSize: Double, magnification: CGFloat) -> CGFloat {
-        let icon = CGFloat(iconSize)
-        guard edge == .bottom else {
-            let m = DockLayoutMetrics.self
-            let extent = icon + m.tileGap
-            return CGFloat(sideTiles) * extent + m.endPadding * 2 + m.dividerExtent
-                + stretch(extent: extent, magnification: magnification) + margin * 2
-        }
-        let lift = icon * (magnification + 0.02)
-        return max(140, DockLayoutMetrics.thickness(forIconSize: icon) + DockLayoutMetrics.edgeGap + lift + 28)
-    }
+    /// The height below the toolbar. It stays put while sliders move, so nothing under it jumps;
+    /// only a Dock standing on its end needs more.
+    static func height(edge: DockEdge) -> CGFloat { edge == .bottom ? 186 : 262 }
 
-    private static let sideTiles = 3
     /// Clear space kept beyond each end of the bar.
     private static let margin: CGFloat = 16
 
@@ -83,28 +60,9 @@ struct DockPreview: View {
         magnification * extent * DockMagnifier.reachInTiles
     }
 
-    // MARK: Backdrop
-
-    @ViewBuilder
-    private var backdrop: some View {
-        if let wallpaper {
-            // Sized by the preview, not the picture: a filled image would otherwise grow the
-            // whole preview past its frame.
-            Color.clear
-                .overlay(alignment: .bottom) {
-                    // The bottom of the desktop, where the Dock really sits.
-                    Image(nsImage: wallpaper)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                }
-                .clipped()
-        } else {
-            LinearGradient(
-                colors: [Color(red: 0.36, green: 0.52, blue: 0.86), Color(red: 0.62, green: 0.45, blue: 0.80), Color(red: 0.93, green: 0.62, blue: 0.55)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        }
+    /// Beside the screen there isn't the length for a strongly magnified bar to stretch into.
+    private var magnification: CGFloat {
+        settings.dockEdge.isVertical ? min(settings.effectiveMagnification, 0.4) : settings.effectiveMagnification
     }
 
     // MARK: Bar
@@ -112,7 +70,7 @@ struct DockPreview: View {
     private func previewBar(layout: DockLayout) -> some View {
         let vertical = layout.isVertical
         let magnifier = DockMagnifier(
-            amount: settings.effectiveMagnification,
+            amount: magnification,
             reach: layout.tileExtent * DockMagnifier.reachInTiles,
             pointer: pointer
         )
@@ -190,8 +148,8 @@ struct DockPreview: View {
         let edge = settings.dockEdge
         let iconSize = CGFloat(settings.iconSize)
         let extent = iconSize + DockLayoutMetrics.tileGap
-        let length = (edge.isVertical ? size.height : size.width) - Self.margin * 2
-            - Self.stretch(extent: extent, magnification: settings.effectiveMagnification)
+        let length = (edge.isVertical ? size.height - topInset : size.width) - Self.margin * 2
+            - Self.stretch(extent: extent, magnification: magnification)
         let room = length - DockLayoutMetrics.endPadding * 2 - DockLayoutMetrics.dividerExtent
         let shown = Array(sampleItems.prefix(max(3, Int((room / extent).rounded(.toNearestOrAwayFromZero)))))
         return DockLayout.make(DockLayoutInput(
@@ -211,15 +169,15 @@ struct DockPreview: View {
         let origin: CGPoint
         switch layout.edge {
         case .bottom: origin = CGPoint(x: (size.width - layout.size.width) / 2, y: size.height - gap - layout.size.height)
-        case .left: origin = CGPoint(x: gap, y: (size.height - layout.size.height) / 2)
-        case .right: origin = CGPoint(x: size.width - gap - layout.size.width, y: (size.height - layout.size.height) / 2)
+        case .left: origin = CGPoint(x: gap, y: topInset + (size.height - topInset - layout.size.height) / 2)
+        case .right: origin = CGPoint(x: size.width - gap - layout.size.width, y: topInset + (size.height - topInset - layout.size.height) / 2)
         }
         return CGRect(origin: origin, size: layout.size)
     }
 
     /// The bar and the space its magnified icons grow into.
     private func hoverArea(_ bar: CGRect, _ layout: DockLayout) -> CGRect {
-        let lift = layout.iconSize * (settings.effectiveMagnification + 0.02)
+        let lift = layout.iconSize * (magnification + 0.02)
         return layout.isVertical ? bar.insetBy(dx: -lift, dy: 0) : bar.insetBy(dx: 0, dy: -lift)
     }
 
@@ -234,27 +192,5 @@ struct DockPreview: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
             if pressedID == id { pressedID = nil }
         }
-    }
-}
-
-/// The current desktop picture, scaled down for the preview.
-enum DesktopPicture {
-    static func load(maxPixel: CGFloat) async -> NSImage? {
-        guard let screen = NSScreen.main, let url = NSWorkspace.shared.desktopImageURL(for: screen) else { return nil }
-        // A picture kept in a privacy-protected folder would raise a consent prompt just to draw
-        // a preview; the gradient stands in instead.
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let protected = ["Desktop", "Documents", "Downloads", "Library/Mobile Documents"].map { home + "/" + $0 }
-        guard !protected.contains(where: { url.path.hasPrefix($0) }) else { return nil }
-        return await Task.detached(priority: .utility) { () -> NSImage? in
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixel,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-            ]
-            guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
-            return NSImage(cgImage: image, size: .zero)
-        }.value
     }
 }

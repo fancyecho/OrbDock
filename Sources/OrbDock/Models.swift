@@ -68,11 +68,11 @@ enum VisibilityPolicy: String, CaseIterable, Identifiable {
     var detail: String {
         switch self {
         case .autoHide:
-            return "平时隐藏，推压屏幕边缘时出现；光标离开后保留片刻再收起，在别处点击或开始打字会立即收起。"
+            return "平时藏起来，推一下屏幕边缘就出现；鼠标离开后停留片刻再收起，在别处点击时立即收起。"
         case .smartHide:
-            return "没有窗口挡住 Dock 时一直显示；当前应用的窗口压到 Dock 区域时自动让位，推压边缘可随时唤出。"
+            return "平时一直在；当前窗口挨到 Dock 时它自动让开，推一下屏幕边缘可以随时唤出。"
         case .alwaysShow:
-            return "始终显示在屏幕边缘。"
+            return "一直停在屏幕边缘，不会收起。"
         }
     }
 }
@@ -84,11 +84,19 @@ enum RevealSensitivity: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    var displayName: String {
+    var shortName: String {
         switch self {
-        case .touch: return "碰到边缘即出现"
-        case .push: return "轻推边缘（推荐）"
-        case .firmPush: return "用力推边缘"
+        case .touch: return "碰一下"
+        case .push: return "轻推"
+        case .firmPush: return "用力推"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .touch: return "鼠标碰到屏幕边缘就出现"
+        case .push: return "鼠标到边缘后再轻推一下，不容易误触"
+        case .firmPush: return "要明显推过去才出现，几乎不会误触"
         }
     }
 
@@ -117,13 +125,15 @@ enum LingerDuration: String, CaseIterable, Identifiable {
         }
     }
 
-    var displayName: String {
+    var shortName: String {
         switch self {
-        case .short: return "短 · 0.35 秒"
-        case .medium: return "适中 · 0.8 秒（推荐）"
-        case .long: return "长 · 1.6 秒"
+        case .short: return "短"
+        case .medium: return "适中"
+        case .long: return "长"
         }
     }
+
+    var detail: String { "鼠标离开 \(seconds.formatted(.number.precision(.fractionLength(0...2)))) 秒后收起" }
 }
 
 /// How a folder stack's tile looks: its newest files fanned out, or the folder's own icon.
@@ -166,7 +176,7 @@ enum AppearanceTheme: String, CaseIterable, Identifiable {
 
     var displayName: String {
         switch self {
-        case .systemGlass: return "标准液态玻璃"
+        case .systemGlass: return "标准"
         case .clearGlass: return "晶莹通透"
         case .darkGlass: return "深邃暗色"
         }
@@ -183,7 +193,7 @@ enum ReflectionStyle: String, CaseIterable, Identifiable {
 
     var displayName: String {
         switch self {
-        case .off: return "关闭"
+        case .off: return "无"
         case .mirror: return "镜面"
         case .lake: return "湖面"
         }
@@ -209,10 +219,10 @@ enum HapticIntensity: String, CaseIterable, Identifiable {
 
     var descriptionText: String {
         switch self {
-        case .off: return "完全关闭触控板震动反馈。"
-        case .subtle: return "只在点击打开、拖动排序时给予极轻反馈（推荐）。"
-        case .balanced: return "滑过图标时附带节流轻震，手感细腻不吵手。"
-        case .crisp: return "滑过、出现、拖动与确认都给予清晰的触感反馈。"
+        case .off: return "没有任何震动。"
+        case .subtle: return "只在打开应用、拖动图标时轻轻一下。"
+        case .balanced: return "滑过图标时也有细微的触感。"
+        case .crisp: return "滑过、出现、拖动和打开都有清晰的触感。"
         }
     }
 }
@@ -231,6 +241,15 @@ enum HotkeyOption: String, CaseIterable, Identifiable {
         case .optionSpace: return "⌥ Option + Space"
         case .controlGrave: return "⌃ Control + `"
         case .optionD: return "⌥ Option + D"
+        }
+    }
+
+    var keyCaps: [String] {
+        switch self {
+        case .optionGrave: return ["⌥", "`"]
+        case .optionSpace: return ["⌥", "空格"]
+        case .controlGrave: return ["⌃", "`"]
+        case .optionD: return ["⌥", "D"]
         }
     }
 

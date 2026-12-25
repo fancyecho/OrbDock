@@ -112,16 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        let hosting = NSHostingController(rootView: PreferencesView(navigation: preferencesNavigation))
-        let window = NSWindow(contentViewController: hosting)
-        window.title = "OrbDock"
-        window.styleMask = [.titled, .closable, .fullSizeContentView]
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
-        window.isMovableByWindowBackground = true
-        window.isReleasedWhenClosed = false
-        window.center()
-
+        let window = PreferencesWindow.make(navigation: preferencesNavigation)
         preferencesWindow = window
         NotificationCenter.default.addObserver(
             forName: NSWindow.willCloseNotification,
@@ -131,6 +122,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.preferencesDidClose()
         }
         bringToFront(window)
+    }
+
+    /// The outcome of a check shows on the About page, and a new version with its notes over it.
+    private func showUpdates() {
+        openPreferencesWindow(tab: .about)
+        let updater = UpdateManager.shared
+        if updater.availableVersion != nil {
+            updater.isShowingRelease = true
+        } else {
+            updater.checkForUpdates(userInitiated: true)
+        }
     }
 
     /// While Preferences is open OrbDock behaves like a normal app: it shows in the Dock and in
@@ -254,18 +256,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.openPreferencesWindow()
         })
 
-        let updateTitle: String
-        if let available = UpdateManager.shared.availableVersion {
-            updateTitle = "发现新版本 v\(available) · 立即更新…"
-        } else {
-            updateTitle = "检查更新…"
-        }
-        menu.addItem(ClosureMenuItem(title: updateTitle) {
-            if UpdateManager.shared.availableVersion != nil {
-                UpdateManager.shared.startDownloadAndInstall()
-            } else {
-                UpdateManager.shared.checkForUpdates(userInitiated: true)
-            }
+        let updater = UpdateManager.shared
+        let updateTitle = updater.availableVersion.map { "更新到 OrbDock \($0)…" } ?? "检查更新…"
+        menu.addItem(ClosureMenuItem(title: updateTitle) { [weak self] in
+            self?.showUpdates()
         })
 
         menu.addItem(.separator())

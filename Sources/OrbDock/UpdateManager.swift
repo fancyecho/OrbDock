@@ -19,6 +19,7 @@ struct GitHubRelease: Decodable {
     let tagName: String
     let name: String?
     let body: String?
+    let publishedAt: String?
     let htmlURL: String
     let assets: [Asset]
 
@@ -26,19 +27,93 @@ struct GitHubRelease: Decodable {
         case tagName = "tag_name"
         case name
         case body
+        case publishedAt = "published_at"
         case htmlURL = "html_url"
         case assets
+    }
+}
+
+/// A published version of OrbDock: what it brings, and where to get it.
+struct AppRelease: Equatable {
+    let version: String
+    /// Markdown, as written on GitHub (see `ReleaseNotes`).
+    let notes: String
+    let publishedAt: Date?
+    let pageURL: URL
+    let downloadURL: URL?
+    let assetName: String?
+    /// Size of the download in bytes; 0 when GitHub doesn't say.
+    let size: Int
+    var checksumURL: URL?
+
+    /// Anything that isn't plainly a ZIP is opened as a disk image.
+    var isDiskImage: Bool { !(assetName ?? downloadURL?.lastPathComponent ?? "").lowercased().hasSuffix(".zip") }
+}
+
+extension AppRelease {
+    init(_ release: GitHubRelease) {
+        let asset = release.assets.first { $0.name.lowercased().hasSuffix(".dmg") }
+            ?? release.assets.first { $0.name.lowercased().hasSuffix(".zip") }
+        let checksum = asset.flatMap { asset in
+            release.assets.first { $0.name.lowercased() == (asset.name + ".sha256").lowercased() }
+                ?? release.assets.first { $0.name.lowercased().hasSuffix(".sha256") }
+        }
+        self.init(
+            version: AppVersion.normalized(release.tagName),
+            notes: (release.body ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            publishedAt: release.publishedAt.flatMap { ISO8601DateFormatter().date(from: $0) },
+            pageURL: URL(string: release.htmlURL) ?? UpdateManager.releasesPageURL,
+            downloadURL: asset.flatMap { URL(string: $0.browserDownloadURL) },
+            assetName: asset?.name,
+            size: asset?.size ?? 0,
+            checksumURL: checksum.flatMap { URL(string: $0.browserDownloadURL) }
+        )
+    }
+}
+
+enum AppVersion {
+    static func normalized(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.lowercased().hasPrefix("v") ? String(trimmed.dropFirst()) : trimmed
+    }
+
+    static func isVersion(_ lhs: String, newerThan rhs: String) -> Bool {
+        func parts(_ version: String) -> [Int] { version.split(separator: ".").map { Int($0.prefix(while: \.isNumber)) ?? 0 } }
+        let (l, r) = (parts(lhs), parts(rhs))
+        for index in 0..<max(l.count, r.count) {
+            let (left, right) = (index < l.count ? l[index] : 0, index < r.count ? r[index] : 0)
+            if left != right { return left > right }
+        }
+        return false
     }
 }
 
 enum UpdateState: Equatable {
     case idle
     case checking
-    case upToDate(latestVersion: String)
-    case available(version: String, notes: String, releaseURL: URL, downloadURL: URL?, assetName: String?)
-    case downloading(version: String, progress: Double)
-    case installing(version: String)
-    case failed(message: String)
+    /// Nothing newer. `latest` is the version in use, unless this one is ahead of what is published.
+    case upToDate(latest: AppRelease?)
+    case available(AppRelease)
+    case downloading(AppRelease, progress: Double)
+    case installing(AppRelease)
+    /// `release` is the update that couldn't be installed; nil when the check itself failed.
+    case failed(message: String, release: AppRelease?)
+
+    /// The version this state is about, if it knows one.
+    var release: AppRelease? {
+        switch self {
+        case .idle, .checking: return nil
+        case .upToDate(let release), .failed(_, let release): return release
+        case .available(let release), .downloading(let release, _), .installing(let release): return release
+        }
+    }
+
+    var isBusy: Bool {
+        switch self {
+        case .checking, .downloading, .installing: return true
+        case .idle, .upToDate, .available, .failed: return false
+        }
+    }
 }
 
 /// Native GitHub Releases self-updater for OrbDock (`fancyecho/OrbDock`).
@@ -55,11 +130,17 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
         URL(string: "https://api.github.com/repos/\(repoOwner)/\(repoName)/releases/latest")!
     }
 
+    static var repositoryURL: URL {
+        URL(string: "https://github.com/\(repoOwner)/\(repoName)")!
+    }
+
     static var releasesPageURL: URL {
         URL(string: "https://github.com/\(repoOwner)/\(repoName)/releases")!
     }
 
-    @Published private(set) var state: UpdateState = .idle
+    @Published private(set) var state: UpdateState
+    /// Preferences shows the release `state` is about, with its notes.
+    @Published var isShowingRelease = false
     @Published var autoCheckEnabled: Bool {
         didSet {
             UserDefaults.standard.set(autoCheckEnabled, forKey: "orbdock.autoCheckUpdates")
@@ -81,7 +162,7 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
     }
 
     var availableVersion: String? {
-        if case .available(let v, _, _, _, _) = state { return v }
+        if case .available(let release) = state { return release.version }
         return nil
     }
 
@@ -90,12 +171,10 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
     private var backgroundScheduler: NSBackgroundActivityScheduler?
 
     private var downloadSession: URLSession?
-    private var pendingDownloadVersion: String = ""
-    private var pendingDownloadIsDMG: Bool = true
-    private var pendingExpectedSize: Int = 0
-    private var pendingChecksumURL: URL?
 
-    private override init() {
+    /// The app has one, `shared`. Others only stand in for it at a given state, in tests.
+    init(state: UpdateState = .idle) {
+        self.state = state
         self.autoCheckEnabled = UserDefaults.standard.object(forKey: "orbdock.autoCheckUpdates") as? Bool ?? true
         super.init()
     }
@@ -135,147 +214,89 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
         backgroundScheduler = scheduler
     }
 
+    /// The user hears back whatever the outcome; a check in the background only speaks up when
+    /// there is something new.
     func checkForUpdates(userInitiated: Bool) {
-        let performCheck = { [weak self] in
-            guard let self else { return }
-            if case .checking = self.state { return }
-            if case .downloading = self.state { return }
-            if case .installing = self.state { return }
+        guard !state.isBusy else { return }
+        if userInitiated { state = .checking }
 
-            if userInitiated {
-                self.state = .checking
+        var request = URLRequest(url: Self.latestReleaseAPIURL)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("OrbDock/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 15
+
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            let result = Self.interpret(data: data, response: response, error: error)
+            DispatchQueue.main.async { self?.finishCheck(result, userInitiated: userInitiated) }
+        }.resume()
+    }
+
+    enum CheckResult: Equatable {
+        case release(AppRelease)
+        case noneYet
+        case failed(String)
+    }
+
+    static func interpret(data: Data?, response: URLResponse?, error: Error?) -> CheckResult {
+        if let error { return .failed(error.localizedDescription) }
+        if let status = (response as? HTTPURLResponse)?.statusCode {
+            switch status {
+            case 200...299: break
+            case 404: return .noneYet
+            case 403, 429: return .failed("查询太频繁了，请过一会儿再试。")
+            default: return .failed("GitHub 暂时没有正常响应（\(status)）。")
             }
-
-            var request = URLRequest(url: Self.latestReleaseAPIURL)
-            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-            request.setValue("OrbDock/\(self.currentVersion)", forHTTPHeaderField: "User-Agent")
-            request.timeoutInterval = 15
-
-            URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
-                guard let self else { return }
-                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: self.lastCheckKey)
-
-                if let error {
-                    DispatchQueue.main.async {
-                        if userInitiated {
-                            self.state = .failed(message: "检查更新失败：\(error.localizedDescription)")
-                        }
-                    }
-                    return
-                }
-
-                if let http = response as? HTTPURLResponse {
-                    if http.statusCode == 404 {
-                        DispatchQueue.main.async {
-                            if userInitiated {
-                                self.state = .upToDate(latestVersion: self.currentVersion)
-                                self.presentUpToDateAlert(version: self.normalizedVersion(self.currentVersion))
-                            }
-                        }
-                        return
-                    }
-                    if http.statusCode == 403 || http.statusCode == 429 {
-                        DispatchQueue.main.async {
-                            if userInitiated {
-                                self.state = .failed(message: "GitHub API 请求频率受限（HTTP \(http.statusCode)），请稍后再试。")
-                            }
-                        }
-                        return
-                    }
-                    guard (200...299).contains(http.statusCode) else {
-                        DispatchQueue.main.async {
-                            if userInitiated {
-                                self.state = .failed(message: "GitHub 服务返回异常状态码（HTTP \(http.statusCode)）。")
-                            }
-                        }
-                        return
-                    }
-                }
-
-                guard let data,
-                      let release = try? JSONDecoder().decode(GitHubRelease.self, from: data) else {
-                    DispatchQueue.main.async {
-                        if userInitiated {
-                            self.state = .failed(message: "无法解析 GitHub Release 信息")
-                        }
-                    }
-                    return
-                }
-
-                let remoteVersion = self.normalizedVersion(release.tagName)
-                let localVersion = self.normalizedVersion(self.currentVersion)
-                let releaseURL = URL(string: release.htmlURL) ?? Self.releasesPageURL
-
-                let preferredAsset = release.assets.first(where: { $0.name.lowercased().hasSuffix(".dmg") })
-                    ?? release.assets.first(where: { $0.name.lowercased().hasSuffix(".zip") })
-                let downloadURL = preferredAsset.flatMap { URL(string: $0.browserDownloadURL) }
-
-                let checksumAsset: GitHubRelease.Asset? = preferredAsset.flatMap { asset in
-                    let expectedName = (asset.name + ".sha256").lowercased()
-                    return release.assets.first(where: { $0.name.lowercased() == expectedName })
-                        ?? release.assets.first(where: { $0.name.lowercased().hasSuffix(".sha256") })
-                }
-                let checksumURL = checksumAsset.flatMap { URL(string: $0.browserDownloadURL) }
-
-                DispatchQueue.main.async {
-                    self.pendingExpectedSize = preferredAsset?.size ?? 0
-                    self.pendingChecksumURL = checksumURL
-
-                    if self.isVersion(remoteVersion, newerThan: localVersion) {
-                        let notes = (release.body ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                        self.state = .available(
-                            version: remoteVersion,
-                            notes: notes.isEmpty ? "包含新功能优化与体验改进。" : notes,
-                            releaseURL: releaseURL,
-                            downloadURL: downloadURL,
-                            assetName: preferredAsset?.name
-                        )
-                        if userInitiated {
-                            self.presentUpdateAlert(
-                                version: remoteVersion,
-                                notes: notes,
-                                releaseURL: releaseURL,
-                                canAutoInstall: downloadURL != nil
-                            )
-                        }
-                    } else {
-                        self.state = .upToDate(latestVersion: remoteVersion)
-                        if userInitiated {
-                            self.presentUpToDateAlert(version: localVersion)
-                        }
-                    }
-                }
-            }.resume()
         }
+        guard let data, let release = try? JSONDecoder().decode(GitHubRelease.self, from: data) else {
+            return .failed("没有读懂 GitHub 返回的版本信息。")
+        }
+        return .release(AppRelease(release))
+    }
 
-        if Thread.isMainThread {
-            performCheck()
-        } else {
-            DispatchQueue.main.async(execute: performCheck)
+    private func finishCheck(_ result: CheckResult, userInitiated: Bool) {
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastCheckKey)
+        // Something else may have begun while a background check was out.
+        guard userInitiated || !state.isBusy else { return }
+        switch result {
+        case .release(let release) where AppVersion.isVersion(release.version, newerThan: AppVersion.normalized(currentVersion)):
+            state = .available(release)
+            if userInitiated { isShowingRelease = true }
+        case .release(let release):
+            guard userInitiated else { return }
+            state = .upToDate(latest: release.version == AppVersion.normalized(currentVersion) ? release : nil)
+        case .noneYet:
+            if userInitiated { state = .upToDate(latest: nil) }
+        case .failed(let message):
+            if userInitiated { state = .failed(message: message, release: nil) }
         }
     }
 
     // MARK: - Download, Pre-Verification & Safe Parameterized Install
 
     func startDownloadAndInstall() {
-        guard case .available(let version, _, let releaseURL, let downloadURL, let assetName) = state else { return }
-        guard let downloadURL else {
-            NSWorkspace.shared.open(releaseURL)
+        let release: AppRelease
+        switch state {
+        case .available(let found), .failed(_, let found?): release = found
+        default: return
+        }
+        guard let downloadURL = release.downloadURL else {
+            NSWorkspace.shared.open(release.pageURL)
             return
         }
 
         downloadSession?.invalidateAndCancel()
-        downloadSession = nil
-
-        pendingDownloadVersion = version
-        let lowerName = (assetName ?? downloadURL.lastPathComponent).lowercased()
-        pendingDownloadIsDMG = lowerName.hasSuffix(".dmg") || !lowerName.hasSuffix(".zip")
-        state = .downloading(version: version, progress: 0.0)
-
-        let config = URLSessionConfiguration.default
-        let session = URLSession(configuration: config, delegate: self, delegateQueue: .main)
-        self.downloadSession = session
+        state = .downloading(release, progress: 0)
+        let session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
+        downloadSession = session
         session.downloadTask(with: downloadURL).resume()
+    }
+
+    func cancelDownload() {
+        guard case .downloading(let release, _) = state else { return }
+        let session = downloadSession
+        downloadSession = nil
+        session?.invalidateAndCancel()
+        state = .available(release)
     }
 
     func urlSession(
@@ -285,19 +306,18 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
-        guard totalBytesExpectedToWrite > 0 else { return }
+        guard session === downloadSession, totalBytesExpectedToWrite > 0,
+              case .downloading(let release, _) = state else { return }
         let ratio = min(max(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite), 0), 1)
-        state = .downloading(version: pendingDownloadVersion, progress: ratio)
+        state = .downloading(release, progress: ratio)
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        let version = pendingDownloadVersion
-        let isDMG = pendingDownloadIsDMG
-        let expectedSize = pendingExpectedSize
-        let checksumURL = pendingChecksumURL
+        guard session === downloadSession, case .downloading(let release, _) = state else { return }
+        let isDMG = release.isDiskImage
 
         if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            state = .failed(message: "下载失败：服务器返回 HTTP \(http.statusCode)")
+            state = .failed(message: "下载失败：服务器返回 HTTP \(http.statusCode)", release: release)
             return
         }
 
@@ -311,47 +331,35 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
             try FileManager.default.moveItem(at: location, to: localFile)
 
             // Verify downloaded file size if GitHub provided one
-            if expectedSize > 0 {
+            if release.size > 0 {
                 let attrs = try FileManager.default.attributesOfItem(atPath: localFile.path)
                 let actualSize = (attrs[.size] as? NSNumber)?.intValue ?? 0
-                guard actualSize == expectedSize else {
+                guard actualSize == release.size else {
                     try? FileManager.default.removeItem(at: tempDir)
-                    state = .failed(message: "安装包大小校验失败（预期 \(expectedSize) 字节，实际 \(actualSize) 字节）。")
+                    state = .failed(message: "安装包不完整（应为 \(release.size) 字节，实际 \(actualSize) 字节）。", release: release)
                     return
                 }
             }
 
-            state = .installing(version: version)
-            verifyAndInstallArchive(
-                at: localFile,
-                workDir: tempDir,
-                isDMG: isDMG,
-                expectedVersion: version,
-                checksumURL: checksumURL
-            )
+            state = .installing(release)
+            verifyAndInstall(release, from: localFile, workDir: tempDir)
         } catch {
             try? FileManager.default.removeItem(at: tempDir)
-            state = .failed(message: "保存安装包失败：\(error.localizedDescription)")
+            state = .failed(message: "保存安装包失败：\(error.localizedDescription)", release: release)
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         session.finishTasksAndInvalidate()
-        if downloadSession === session {
-            downloadSession = nil
-        }
-        if let error {
-            state = .failed(message: "下载更新失败：\(error.localizedDescription)")
+        // One that was cancelled is no longer the current session, and is nobody's failure.
+        guard downloadSession === session else { return }
+        downloadSession = nil
+        if let error, case .downloading(let release, _) = state {
+            state = .failed(message: "下载没有完成：\(error.localizedDescription)", release: release)
         }
     }
 
-    private func verifyAndInstallArchive(
-        at archiveURL: URL,
-        workDir: URL,
-        isDMG: Bool,
-        expectedVersion: String,
-        checksumURL: URL?
-    ) {
+    private func verifyAndInstall(_ release: AppRelease, from archiveURL: URL, workDir: URL) {
         let currentAppURL = Bundle.main.bundleURL.standardizedFileURL
         guard currentAppURL.pathExtension == "app" else {
             NSWorkspace.shared.open(archiveURL)
@@ -362,7 +370,7 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
         let parentDir = currentAppURL.deletingLastPathComponent().path
         guard FileManager.default.isWritableFile(atPath: parentDir) else {
             NSWorkspace.shared.open(archiveURL)
-            state = .failed(message: "当前目录无写入权限，已为你打开安装包，请手动拖入「应用程序」覆盖更新。")
+            state = .failed(message: "OrbDock 所在的文件夹无法写入。已打开安装包，请把它拖入“应用程序”完成更新。", release: release)
             return
         }
 
@@ -377,12 +385,12 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
                 }
                 try? FileManager.default.removeItem(at: workDir)
                 DispatchQueue.main.async {
-                    self.state = .failed(message: message)
+                    self.state = .failed(message: message, release: release)
                 }
             }
 
             // 1) Optional SHA-256 verification when a .sha256 sidecar asset is published
-            if let checksumURL {
+            if let checksumURL = release.checksumURL {
                 if let expectedHash = self.fetchExpectedSHA256(from: checksumURL) {
                     guard let actualHash = self.computeFileSHA256(at: archiveURL),
                           actualHash == expectedHash else {
@@ -408,7 +416,7 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
             }
 
             let sourceAppURL: URL?
-            if isDMG {
+            if release.isDiskImage {
                 let mountPoint = workDir.appendingPathComponent("mount")
                 try? FileManager.default.createDirectory(at: mountPoint, withIntermediateDirectories: true)
                 let attachStatus = self.runTool(
@@ -459,11 +467,11 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
             }
 
             // 4) Verify Version matches release tag
-            let candidateVersion = self.normalizedVersion(
+            let candidateVersion = AppVersion.normalized(
                 (candidateBundle.infoDictionary?["CFBundleShortVersionString"] as? String) ?? ""
             )
-            if !candidateVersion.isEmpty && candidateVersion != expectedVersion {
-                fail("更新包版本号不匹配（预期 v\(expectedVersion)，实际 v\(candidateVersion)）。")
+            if !candidateVersion.isEmpty && candidateVersion != release.version {
+                fail("更新包版本号不匹配（预期 v\(release.version)，实际 v\(candidateVersion)）。")
                 return
             }
 
@@ -611,65 +619,5 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
         } catch {
             return -1
         }
-    }
-
-    // MARK: - Native Alerts
-
-    private func presentUpdateAlert(version: String, notes: String, releaseURL: URL, canAutoInstall: Bool) {
-        NSApp.activate()
-        let alert = NSAlert()
-        alert.messageText = "发现 OrbDock 新版本 v\(version)"
-        alert.informativeText = notes.isEmpty
-            ? "当前版本为 v\(currentVersion)，建议升级以获得最新功能与体验优化。"
-            : "当前版本：v\(currentVersion)\n\n更新内容：\n\(notes)"
-        alert.alertStyle = .informational
-        if canAutoInstall {
-            alert.addButton(withTitle: "立即下载并自动更新")
-        }
-        alert.addButton(withTitle: "前往 GitHub 查看")
-        alert.addButton(withTitle: "稍后提醒")
-
-        let response = alert.runModal()
-        if canAutoInstall {
-            if response == .alertFirstButtonReturn {
-                startDownloadAndInstall()
-            } else if response == .alertSecondButtonReturn {
-                NSWorkspace.shared.open(releaseURL)
-            }
-        } else if response == .alertFirstButtonReturn {
-            NSWorkspace.shared.open(releaseURL)
-        }
-    }
-
-    private func presentUpToDateAlert(version: String) {
-        NSApp.activate()
-        let alert = NSAlert()
-        alert.messageText = "OrbDock 已是最新版本"
-        alert.informativeText = "当前运行的是 v\(version)，暂无可用更新。"
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: "好")
-        alert.runModal()
-    }
-
-    // MARK: - SemVer Comparison
-
-    private func normalizedVersion(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.lowercased().hasPrefix("v") {
-            return String(trimmed.dropFirst())
-        }
-        return trimmed
-    }
-
-    private func isVersion(_ lhs: String, newerThan rhs: String) -> Bool {
-        let lParts = lhs.split(separator: ".").map { Int($0.prefix(while: \.isNumber)) ?? 0 }
-        let rParts = rhs.split(separator: ".").map { Int($0.prefix(while: \.isNumber)) ?? 0 }
-        let count = max(lParts.count, rParts.count)
-        for i in 0..<count {
-            let l = i < lParts.count ? lParts[i] : 0
-            let r = i < rParts.count ? rParts[i] : 0
-            if l != r { return l > r }
-        }
-        return false
     }
 }
